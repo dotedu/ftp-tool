@@ -22,6 +22,7 @@ from cryptography.x509.oid import NameOID
 import paramiko
 from pyftpdlib.authorizers import DummyAuthorizer
 from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.ioloop import IOLoop
 from pyftpdlib.servers import ThreadedFTPServer
 import pytest
 
@@ -325,6 +326,22 @@ def sftp_server(tmp_path: Path) -> Iterator[LocalSFTPServer]:
         srv.stop()
 
 
+class _IsolatedThreadedFTPServer(ThreadedFTPServer):
+    """ThreadedFTPServer with per-instance shutdown flag and lock.
+
+    pyftpdlib defines _exit and _lock on the ThreadedFTPServer class, so a
+    shutdown of one instance (including the delayed second close_all() run by
+    serve_forever's thread) sets the shared Event and kills worker threads of
+    every other instance in the process. Shadowing both as instance attributes
+    keeps each server's lifecycle independent.
+    """
+
+    def __init__(self, address_or_socket, handler, ioloop=None, backlog=100):
+        self._exit = threading.Event()
+        self._lock = threading.Lock()
+        super().__init__(address_or_socket, handler, ioloop=ioloop, backlog=backlog)
+
+
 class LocalFTPServer:
     def __init__(self, root_dir: Path, *, masquerade_address: str | None = None) -> None:
         self.root_dir = root_dir
@@ -344,10 +361,16 @@ class LocalFTPServer:
             QuietHandler.masquerade_address = masquerade_address
         QuietHandler.encoding = "utf-8"
 
-        self._server = ThreadedFTPServer(("127.0.0.1", 0), QuietHandler)
+        self._server = _IsolatedThreadedFTPServer(
+            ("127.0.0.1", 0), QuietHandler, ioloop=IOLoop.factory()
+        )
         self.host = "127.0.0.1"
         self.port = self._server.address[1]
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"timeout": 0.1, "blocking": True, "handle_exit": False},
+            daemon=True,
+        )
         self._thread.start()
 
     def write_remote_file(self, rel_path: str, content: bytes, mtime: float | None = None) -> Path:
@@ -360,6 +383,7 @@ class LocalFTPServer:
 
     def stop(self) -> None:
         self._server.close_all()
+        self._thread.join(timeout=5)
 
 
 @pytest.fixture

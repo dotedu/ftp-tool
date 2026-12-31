@@ -1593,6 +1593,26 @@ class SyncEngine:
                 "downloaded_files": 0,
                 "error_message": str(exc),
             }
+        except Exception as exc:
+            logger.exception("Job '%s' aborted before completion: %s", job.name, exc)
+            if run_id:
+                try:
+                    self.db.finish_job_run(
+                        run_id,
+                        job_id=job.id,
+                        status="failed",
+                        scanned_files=0,
+                        downloaded_files=0,
+                        downloaded_bytes=0,
+                        skipped_files=0,
+                        failed_files=0,
+                        pruned_dirs=0,
+                        error_message=str(exc),
+                        summary={"error": str(exc)},
+                    )
+                except Exception:
+                    logger.exception("Failed to persist failure state for job '%s'", job.name)
+            raise
         finally:
             self.locks.release(job.id)
 
@@ -1614,37 +1634,25 @@ class SyncEngine:
                 raise KeyError(f"DirectoryRule '{only_rule_id}' not found in job '{job.name}'")
             rule_obj = matched[0]
 
-        run_id = self.db.create_job_run(
-            job_id=job.id,
-            job_name=job.name,
-            trigger_type=trigger_type,
-            rule_id=rule_obj.id if rule_obj else None,
-            rule_name=rule_obj.name if rule_obj else None,
-        )
-
         if not self.locks.try_acquire(
             job_id=job.id,
             job_name=job.name,
-            run_id=run_id,
+            run_id="pending",
             trigger_type=trigger_type,
             rule_id=rule_obj.id if rule_obj else None,
         ):
-            self.db.finish_job_run(
-                run_id,
-                job_id=job.id,
-                status="skipped_locked",
-                scanned_files=0,
-                downloaded_files=0,
-                downloaded_bytes=0,
-                skipped_files=0,
-                failed_files=0,
-                pruned_dirs=0,
-                error_message="Job is already running",
-                summary={},
-            )
             raise JobAlreadyRunningError(f"Job '{job.name}' is already running")
 
+        run_id: str | None = None
         try:
+            run_id = self.db.create_job_run(
+                job_id=job.id,
+                job_name=job.name,
+                trigger_type=trigger_type,
+                rule_id=rule_obj.id if rule_obj else None,
+                rule_name=rule_obj.name if rule_obj else None,
+            )
+            self.locks.set_run_id(job.id, run_id)
             thread = threading.Thread(
                 target=self.execute_job,
                 kwargs={
@@ -1657,7 +1665,24 @@ class SyncEngine:
                 daemon=True,
             )
             thread.start()
-        except Exception:
+        except Exception as exc:
+            if run_id is not None:
+                try:
+                    self.db.finish_job_run(
+                        run_id,
+                        job_id=job.id,
+                        status="failed",
+                        scanned_files=0,
+                        downloaded_files=0,
+                        downloaded_bytes=0,
+                        skipped_files=0,
+                        failed_files=0,
+                        pruned_dirs=0,
+                        error_message=f"Failed to start job worker: {exc}",
+                        summary={"start_error": str(exc)},
+                    )
+                except Exception:
+                    logger.exception("Failed to persist start failure for job '%s'", job.name)
             self.locks.release(job.id)
             raise
 
