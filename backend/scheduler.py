@@ -13,7 +13,7 @@ from apscheduler.triggers.cron import CronTrigger
 from croniter import croniter
 
 from .db import Database
-from .engine import SyncEngine
+from .engine import JobAlreadyRunningError, SyncEngine
 from .settings import Settings
 
 logger = logging.getLogger("fileflow.scheduler")
@@ -73,12 +73,33 @@ class JobSchedulerManager:
             },
         )
         self._started = False
+        self._startup_jobs_triggered = False
 
     def start(self) -> None:
         if not self._started:
             self._scheduler.start()
             self._started = True
             self.reload_all_jobs()
+            self.trigger_startup_jobs()
+
+    def trigger_startup_jobs(self) -> None:
+        """Trigger run_on_startup jobs once on the first scheduler start."""
+        if not self._started or self._startup_jobs_triggered:
+            return
+        self._startup_jobs_triggered = True
+        triggered = 0
+        for job in self.db.list_jobs(self.settings.download_dir):
+            if not (job.enabled and job.run_on_startup):
+                continue
+            try:
+                self.engine.trigger_async_run(job.id, trigger_type="startup")
+                triggered += 1
+            except JobAlreadyRunningError:
+                logger.info("Startup run skipped for job '%s': already running", job.name)
+            except Exception as exc:
+                logger.error("Failed to trigger startup run for job '%s': %s", job.name, exc)
+        if triggered:
+            logger.info("Startup runs triggered: %d job(s)", triggered)
 
     def shutdown(self) -> None:
         if self._started:

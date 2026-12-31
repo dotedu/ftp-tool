@@ -58,6 +58,13 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             cipher=cipher,
             notifier_secret_fields=registries.notifiers.secret_fields_map(),
         )
+        recovered_runs, recovered_jobs = db.recover_interrupted_runs()
+        if recovered_runs or recovered_jobs:
+            logger.warning(
+                "Recovered %d interrupted run(s) and %d job(s) left running by previous shutdown",
+                recovered_runs,
+                recovered_jobs,
+            )
         saved_lvl = db.get_setting("log_level")
         if saved_lvl:
             try:

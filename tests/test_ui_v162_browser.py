@@ -943,3 +943,148 @@ def test_ui_v162_text_input_focus_retention(tmp_path: Path) -> None:
             pass
 
     assert not failures, "Text input focus retention failures:\n" + "\n".join(failures[:40])
+
+
+def test_ui_v162_run_on_startup_toggle_browser(tmp_path: Path) -> None:
+    dist_index = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "index.html"
+    assert dist_index.exists(), "frontend/dist not built; run pnpm build before pytest"
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        download_dir=tmp_path / "download",
+        log_dir=tmp_path / "logs",
+        db_path=tmp_path / "data" / "fileflow.db",
+        log_file=tmp_path / "logs" / "agent.log",
+        auth_enabled=False,
+    )
+    settings.ensure_directories()
+    app = create_app(settings)
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and not server.started:
+        time.sleep(0.05)
+    assert server.started, "uvicorn test server failed to start"
+    _seed_app_data(app, settings)
+    base_url = f"http://127.0.0.1:{port}/"
+
+    profile_dir = tmp_path / "edge-profile-startup"
+    edge = None
+    ws = None
+    failures: list[str] = []
+    try:
+        edge, ws, cdp = _launch_edge_cdp(profile_dir)
+        cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+        )
+        cdp.clear_events()
+        cdp.send("Page.navigate", {"url": f"{base_url}?case=run-on-startup"})
+        _wait_until(
+            cdp,
+            "document.readyState === 'complete' && !!document.querySelector('h1') && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        _click_text(cdp, "同步任务")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '同步任务' && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        _click_text(cdp, "新建任务")
+        _wait_until(cdp, "!!document.querySelector('[role=\"dialog\"]')")
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#job-name", "开机任务", "任务抽屉/任务名称", failures)
+        cdp.eval("""(() => {
+          const sel = document.querySelector('#job-conn');
+          const opt = [...sel.options].find((o) => o.value);
+          if (opt && sel.value !== opt.value) {
+            const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+            setter.call(sel, opt.value);
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          return sel.value;
+        })()""")
+        time.sleep(0.05)
+        clicked = cdp.eval("""(() => {
+          const sw = document.querySelector('#job-run-on-startup');
+          if (!sw) return false;
+          sw.click();
+          return true;
+        })()""")
+        if not clicked:
+            failures.append("[启动即运行] switch missing")
+        else:
+            _wait_until(cdp, "document.querySelector('#job-run-on-startup')?.getAttribute('aria-checked') === 'true'")
+        _click_text(cdp, "保存", scope="document.querySelector('[role=\"dialog\"]')")
+        _wait_until(cdp, "!document.querySelector('[role=\"dialog\"]')")
+        deadline = time.time() + 8
+        created = None
+        while time.time() < deadline:
+            created = app.state.db.get_job("开机任务", settings.download_dir)
+            if created is not None:
+                break
+            time.sleep(0.05)
+        if created is None or created.run_on_startup is not True:
+            failures.append(f"[启动即运行] create did not persist run_on_startup=True: {created}")
+
+        _wait_until(
+            cdp,
+            "[...document.querySelectorAll('tbody tr')].some((tr) => tr.textContent.includes('开机任务'))",
+        )
+        opened = cdp.eval("""(() => {
+          const row = [...document.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('开机任务'));
+          if (!row) return false;
+          const btn = [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === '编辑');
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()""")
+        if not opened:
+            failures.append("[启动即运行] edit action not found for new job")
+        _wait_until(cdp, "!!document.querySelector('[role=\"dialog\"]')")
+        time.sleep(0.12)
+        if not cdp.eval("document.querySelector('#job-run-on-startup')?.getAttribute('aria-checked') === 'true'"):
+            failures.append("[启动即运行] edit drawer did not echo run_on_startup=True")
+        cdp.eval("document.querySelector('#job-run-on-startup')?.click()")
+        _wait_until(cdp, "document.querySelector('#job-run-on-startup')?.getAttribute('aria-checked') === 'false'")
+        _type_with_focus_probe(cdp, "#job-root", "focusroot", "任务抽屉/目标目录", failures)
+        _click_text(cdp, "保存", scope="document.querySelector('[role=\"dialog\"]')")
+        _wait_until(cdp, "!document.querySelector('[role=\"dialog\"]')")
+        deadline = time.time() + 8
+        updated = None
+        while time.time() < deadline:
+            updated = app.state.db.get_job("开机任务", settings.download_dir)
+            if updated is not None and updated.run_on_startup is False:
+                break
+            time.sleep(0.05)
+        if updated is None or updated.run_on_startup is not False:
+            failures.append(f"[启动即运行] update did not persist run_on_startup=False: {updated}")
+
+        cdp.drain()
+        for err in cdp.errors():
+            failures.append(f"[启动即运行/console] {err}")
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
+        if edge is not None:
+            try:
+                edge.terminate()
+                edge.wait(timeout=5)
+            except Exception:
+                try:
+                    edge.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(profile_dir, ignore_errors=True)
+        try:
+            server.should_exit = True
+            thread.join(timeout=8)
+        except Exception:
+            pass
+
+    assert not failures, "run_on_startup browser failures:\n" + "\n".join(failures[:40])

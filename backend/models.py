@@ -304,6 +304,7 @@ class JobPayload(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=120)
     enabled: bool = True
+    run_on_startup: bool = False
     schedule: str = Field(..., min_length=5, max_length=100)
     connection_ref: str = Field(..., min_length=1)
     target_root: str | None = None
@@ -330,6 +331,7 @@ class JobResponse(BaseModel):
     id: str
     name: str
     enabled: bool
+    run_on_startup: bool = False
     schedule: str
     connection_id: str
     connection_ref: str

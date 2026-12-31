@@ -262,6 +262,7 @@ export interface JobExecutionConfig {
 export interface JobPayload {
   name: string;
   enabled: boolean;
+  run_on_startup: boolean;
   schedule: string;
   connection_ref: string;
   target_root?: string | null;
@@ -273,6 +274,7 @@ export interface JobResponse {
   id: string;
   name: string;
   enabled: boolean;
+  run_on_startup: boolean;
   schedule: string;
   connection_id: string;
   connection_ref: string;

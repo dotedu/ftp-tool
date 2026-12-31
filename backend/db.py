@@ -36,6 +36,9 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+INTERRUPTED_BY_RESTART_MESSAGE = "Interrupted by service restart"
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS connections (
     id TEXT PRIMARY KEY,
@@ -66,6 +69,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     enabled INTEGER NOT NULL DEFAULT 1,
+    run_on_startup INTEGER NOT NULL DEFAULT 0,
     schedule TEXT NOT NULL,
     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE RESTRICT,
     target_root TEXT,
@@ -247,6 +251,13 @@ class Database:
                 ):
                     if col not in existing_cols:
                         conn.execute(f"ALTER TABLE connections ADD COLUMN {col} {col_def}")
+                job_cols = {
+                    r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+                }
+                if "run_on_startup" not in job_cols:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN run_on_startup INTEGER NOT NULL DEFAULT 0"
+                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -1021,6 +1032,7 @@ class Database:
             id=row["id"],
             name=row["name"],
             enabled=bool(row["enabled"]),
+            run_on_startup=bool(row["run_on_startup"]),
             schedule=row["schedule"],
             connection_id=row["connection_id"],
             connection_ref=row["connection_name"],
@@ -1090,14 +1102,15 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO jobs (
-                    id, name, enabled, schedule, connection_id, target_root,
+                    id, name, enabled, run_on_startup, schedule, connection_id, target_root,
                     execution_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
                     payload.name,
                     int(payload.enabled),
+                    int(payload.run_on_startup),
                     payload.schedule,
                     conn_id,
                     payload.target_root,
@@ -1233,13 +1246,14 @@ class Database:
             conn.execute(
                 """
                 UPDATE jobs SET
-                    name = ?, enabled = ?, schedule = ?, connection_id = ?,
+                    name = ?, enabled = ?, run_on_startup = ?, schedule = ?, connection_id = ?,
                     target_root = ?, execution_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     payload.name,
                     int(payload.enabled),
+                    int(payload.run_on_startup),
                     payload.schedule,
                     conn_id,
                     payload.target_root,
@@ -1424,6 +1438,28 @@ class Database:
             )
 
     # ---------------- Execution Runs & Persisted Logs ----------------
+
+    def recover_interrupted_runs(self) -> tuple[int, int]:
+        """Reconcile runs and jobs left in 'running' by an unclean shutdown."""
+        now = utc_now_iso()
+        with self.write_tx() as conn:
+            runs = conn.execute(
+                """
+                UPDATE job_runs SET
+                    status = 'failed', finished_at = ?, error_message = ?
+                WHERE status = 'running'
+                """,
+                (now, INTERRUPTED_BY_RESTART_MESSAGE),
+            )
+            jobs = conn.execute(
+                """
+                UPDATE jobs SET
+                    last_status = 'failed', last_failure_at = ?, last_error = ?
+                WHERE last_status = 'running'
+                """,
+                (now, INTERRUPTED_BY_RESTART_MESSAGE),
+            )
+        return runs.rowcount, jobs.rowcount
 
     def create_job_run(
         self,

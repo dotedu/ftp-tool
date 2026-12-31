@@ -86,6 +86,7 @@ interface RuleForm {
 interface JobForm {
   name: string;
   enabled: boolean;
+  run_on_startup: boolean;
   schedule: string;
   connection_ref: string;
   target_root: string;
@@ -183,6 +184,7 @@ function emptyJobForm(connections: ConnectionResponse[]): JobForm {
   return {
     name: '',
     enabled: true,
+    run_on_startup: false,
     schedule: '*/30 * * * *',
     connection_ref: connections[0]?.id || '',
     target_root: '',
@@ -263,6 +265,7 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
     setForm({
       name: job.name,
       enabled: job.enabled,
+      run_on_startup: job.run_on_startup,
       schedule: job.schedule,
       connection_ref: job.connection_id,
       target_root: job.target_root || '',
@@ -312,6 +315,7 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
   const buildPayload = (): JobPayload => ({
     name: form.name.trim(),
     enabled: form.enabled,
+    run_on_startup: form.run_on_startup,
     schedule: form.schedule.trim(),
     connection_ref: form.connection_ref,
     target_root: form.target_root.trim() || null,
@@ -681,6 +685,18 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                 <div className="gs-switch-row">
                   <span className="gs-caption">{form.enabled ? '已启用' : '已暂停'}</span>
                   <GsToggleSwitch checked={form.enabled} onChange={(checked) => setForm({ ...form, enabled: checked })} label="启用" />
+                </div>
+              </div>
+              <div className="gs-field">
+                <span className="gs-label">启动即运行</span>
+                <div className="gs-switch-row">
+                  <span className="gs-caption">{form.run_on_startup ? '已开启' : '已关闭'}</span>
+                  <GsToggleSwitch
+                    id="job-run-on-startup"
+                    checked={form.run_on_startup}
+                    onChange={(checked) => setForm({ ...form, run_on_startup: checked })}
+                    label="启动即运行"
+                  />
                 </div>
               </div>
               <div className="gs-field">

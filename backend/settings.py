@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import logging
 import os
 from pathlib import Path
 import secrets
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+logger = logging.getLogger("fileflow.settings")
 
 
 def _parse_bool(val: str | None, default: bool) -> bool:
@@ -29,6 +32,7 @@ def get_timezone(tz_name: str) -> ZoneInfo:
     try:
         return ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, KeyError, ValueError):
+        logger.warning("Invalid TZ %r; falling back to UTC", tz_name)
         return ZoneInfo("UTC")
 
 

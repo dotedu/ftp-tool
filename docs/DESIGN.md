@@ -34,6 +34,7 @@
 | `id` | TEXT PK | UUID |
 | `name` | TEXT UNIQUE NOT NULL | 任务名（大小写不敏感唯一） |
 | `enabled` | INTEGER NOT NULL DEFAULT 1 | 是否启用调度 |
+| `run_on_startup` | INTEGER NOT NULL DEFAULT 0 | 是否在进程首次启动时异步触发一次；存量库通过 `PRAGMA table_info(jobs)` 检测后幂等补列，默认 0 |
 | `schedule` | TEXT NOT NULL | 5 字段标准 Cron：`minute hour day month day_of_week` |
 | `connection_id` | TEXT NOT NULL REFERENCES `connections(id)` ON DELETE RESTRICT | 引用连接 |
 | `target_root` | TEXT | 覆盖默认下载根目录；为空时使用 `settings.download_dir` |
@@ -90,7 +91,7 @@
 | `id` | UUID 运行 ID |
 | `job_id` / `job_name` | 任务标识 |
 | `rule_id` / `rule_name` | 单规则运行时记录，否则 NULL |
-| `trigger_type` | `schedule` / `manual_job` / `manual_rule` |
+| `trigger_type` | `schedule` / `manual_job` / `manual_rule` / `startup` |
 | `status` | `running` / `success` / `partial` / `failed` / `cancelled` / `skipped_locked` |
 | `started_at` / `finished_at` | UTC ISO8601 |
 | `scanned_files` / `downloaded_files` / `downloaded_bytes` / `skipped_files` / `failed_files` / `pruned_dirs` | 统计 |
@@ -238,6 +239,12 @@
   - 保留未超期文件。
 - 返回删除条目计数，异常仅告警不影响主流程。
 
+### 7.3 启动恢复与启动即运行
+
+- 启动收口：应用 lifespan 在 `JobSchedulerManager.start()` 之前调用 `Database.recover_interrupted_runs()`，将崩溃残留的 `job_runs.status = 'running'` 置为 `failed`（补齐 `finished_at`），将 `jobs.last_status = 'running'` 置为 `failed`（补齐 `last_failure_at`），`error_message` / `last_error` 统一写为 `Interrupted by service restart`。
+- 启动即运行：`JobSchedulerManager.start()` 在 `reload_all_jobs()` 之后显式调用一次性的 `trigger_startup_jobs()`；仅对 `enabled=True` 且 `run_on_startup=True` 的任务调用 `engine.trigger_async_run(job.id, trigger_type="startup")`。后续 `reload_all_jobs()` / `sync_single_job()` 不重复触发；任务已持锁（`JobAlreadyRunningError`）时仅记日志并跳过。
+- 时区回退：`TZ` 无法解析时 `get_timezone()` 回退 UTC 并输出包含原 `TZ` 值与 `UTC` 的 warning 日志。
+
 ## 8. 通知防刷屏聚合与故障冷却状态机
 
 `NotificationDispatcher` 使用独立后台线程与 `queue.Queue` 异步投递，所有异常捕获为告警日志。
@@ -367,8 +374,8 @@
 
 ### 9.6 任务与目录规则
 
-- `GET /api/jobs` / `GET /api/jobs/{id}` → `JobResponse`（含 `directory_rules[]`、`is_running`、`next_run_at`、`last_*`、`effective_target_root` 等）。
-- `POST /api/jobs`（201）/ `PUT /api/jobs/{id}`：请求 `JobPayload`：`name`、`enabled`、`schedule`（5 字段 Cron）、`connection_ref`（ID 或名称）、`target_root`、`execution`、`directory_rules[]`。校验 Cron、时间过滤语法、连接存在、规则名唯一。
+- `GET /api/jobs` / `GET /api/jobs/{id}` → `JobResponse`（含 `directory_rules[]`、`is_running`、`next_run_at`、`last_*`、`run_on_startup`、`effective_target_root` 等）。
+- `POST /api/jobs`（201）/ `PUT /api/jobs/{id}`：请求 `JobPayload`：`name`、`enabled`、`run_on_startup`（默认 false）、`schedule`（5 字段 Cron）、`connection_ref`（ID 或名称）、`target_root`、`execution`、`directory_rules[]`。校验 Cron、时间过滤语法、连接存在、规则名唯一。
 - `DELETE /api/jobs/{id}`：运行中 409。
 - `POST /api/jobs/{id}/toggle`：请求 `{"enabled": bool}` → `JobResponse`。
 - `POST /api/jobs/{id}/run`：异步启动整 Job；返回 `{"run_id","job_id","job_name","rule_id","status":"running"}`；已运行 409。
