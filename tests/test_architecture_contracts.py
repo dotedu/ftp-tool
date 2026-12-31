@@ -783,7 +783,7 @@ class _FakeSession(RemoteSession):
     def stat_file(self, remote_path: str) -> RemoteEntry:
         return RemoteEntry(name="x", full_path=remote_path, is_dir=False, size=0, mtime=0)
 
-    def open_reader(self, remote_path: str, offset: int = 0):
+    def open_reader(self, remote_path: str, offset: int = 0, file_size: int | None = None):
         class _R:
             def __enter__(self_inner):
                 return self_inner

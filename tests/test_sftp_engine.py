@@ -6,12 +6,15 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import queue
+import socket
 import threading
 import time
 
 import paramiko
 import pytest
 
+import backend.transports.sftp as sftp_module
 from backend.bootstrap import build_registries
 from backend.crypto import CredentialCipher
 from backend.db import Database
@@ -21,11 +24,15 @@ from backend.models import (
     DirectoryRulePayload,
     JobExecutionConfig,
     JobPayload,
+    NetworkProxyConfig,
     TimeFilterConfig,
 )
 from backend.notifiers.base import NotificationEvent
 from backend.settings import Settings
-from backend.transports.base import test_connection_profile as run_connection_profile
+from backend.transports.base import (
+    TransportConnectContext,
+    test_connection_profile as run_connection_profile,
+)
 
 
 class CaptureNotifier:
@@ -286,6 +293,10 @@ def test_timeout_reconnect_resumes_part(sftp_server, tmp_path: Path) -> None:
     offsets = [off for (path, off) in sftp_server.read_offsets if path.endswith("mc4_fw.puf")]
     assert any(off > 0 for off in offsets), f"expected resumed read offset, got {offsets[:10]}"
     assert res["downloaded_bytes"] < len(payload_bytes)
+    deadline = time.time() + 3
+    while time.time() < deadline and any(t.name == "sftp-prefetch" for t in threading.enumerate()):
+        time.sleep(0.02)
+    assert not [t for t in threading.enumerate() if t.name == "sftp-prefetch"]
 
 
 def test_cancel_aborts_session_keeps_part_and_releases_lock_after_handle_closed(
@@ -423,3 +434,272 @@ def test_non_reentrant_lock_and_pre_seeded_resume(sftp_server, tmp_path: Path) -
             engine.execute_job(job.id, trigger_type="manual_job")
     finally:
         engine.locks.release(job.id)
+
+
+def _make_single_file_job(settings, db, sftp_server, *, name: str) -> tuple[str, str]:
+    conn_id = _create_sftp_connection(db, sftp_server, name=f"{name}-conn")
+    job = db.create_job(
+        JobPayload(
+            name=name,
+            enabled=True,
+            schedule="0 * * * *",
+            connection_ref=f"{name}-conn",
+            execution=JobExecutionConfig(mode="serial", retry_count=0, retry_delay_seconds=0.1),
+            directory_rules=[
+                DirectoryRulePayload(name="rule", remote_path="/firmware/big", target_subdir="big")
+            ],
+        ),
+        settings.download_dir,
+    )
+    return conn_id, job.id
+
+
+def _spy_prefetch(monkeypatch) -> list[tuple[int | None, int | None]]:
+    calls: list[tuple[int | None, int | None]] = []
+    orig = paramiko.SFTPFile.prefetch
+
+    def _spy(self, file_size=None, max_concurrent_requests=None):
+        calls.append((file_size, max_concurrent_requests))
+        return orig(self, file_size=file_size, max_concurrent_requests=max_concurrent_requests)
+
+    def _forbid_stat(self):
+        raise AssertionError("prefetch must not issue an extra STAT round-trip when file_size is known")
+
+    monkeypatch.setattr(sftp_module._PrefetchControlledSftpFile, "prefetch", _spy)
+    monkeypatch.setattr(sftp_module._PrefetchControlledSftpFile, "stat", _forbid_stat)
+    return calls
+
+
+def test_prefetch_pipeline_full_download_is_bounded_and_byte_exact(
+    sftp_server, tmp_path: Path, monkeypatch
+) -> None:
+    payload = bytes((i * 131 + 17) % 256 for i in range(320 * 1024))
+    mtime = int(datetime(2026, 9, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+    sftp_server.write_remote_file("firmware/big/big_fw.puf", payload, mtime=mtime)
+    calls = _spy_prefetch(monkeypatch)
+
+    settings, db, engine, _ = _make_env(tmp_path)
+    _, job_id = _make_single_file_job(settings, db, sftp_server, name="prefetch-full")
+    res = engine.execute_job(job_id, trigger_type="manual_job")
+    assert res["status"] == "success"
+    assert res["downloaded_files"] == 1
+    assert (settings.download_dir / "big" / "big_fw.puf").read_bytes() == payload
+    assert calls == [(len(payload), sftp_module._PREFETCH_MAX_CONCURRENT_REQUESTS)]
+    assert sftp_module._PREFETCH_MAX_CONCURRENT_REQUESTS * paramiko.SFTPFile.MAX_REQUEST_SIZE <= 2 * 1024 * 1024
+
+
+def test_small_file_skips_prefetch(sftp_server, tmp_path: Path, monkeypatch) -> None:
+    payload = b"SMALL_FILE_" * 400  # 4.4 KB
+    mtime = int(datetime(2026, 9, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+    sftp_server.write_remote_file("firmware/big/big_fw.puf", payload, mtime=mtime)
+    calls = _spy_prefetch(monkeypatch)
+
+    settings, db, engine, _ = _make_env(tmp_path)
+    _, job_id = _make_single_file_job(settings, db, sftp_server, name="prefetch-small")
+    res = engine.execute_job(job_id, trigger_type="manual_job")
+    assert res["status"] == "success"
+    assert (settings.download_dir / "big" / "big_fw.puf").read_bytes() == payload
+    assert calls == []
+
+
+def test_prefetch_resume_offset_starts_from_offset_and_is_byte_exact(
+    sftp_server, tmp_path: Path, monkeypatch
+) -> None:
+    payload = bytes((i * 29 + 7) % 256 for i in range(300 * 1024))
+    mtime = int(datetime(2026, 9, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+    sftp_server.write_remote_file("firmware/big/big_fw.puf", payload, mtime=mtime)
+    calls = _spy_prefetch(monkeypatch)
+
+    settings, db, engine, _ = _make_env(tmp_path)
+    _, job_id = _make_single_file_job(settings, db, sftp_server, name="prefetch-resume")
+    resume_at = 100 * 1024
+    dest_dir = settings.download_dir / "big"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    part_file = dest_dir / "big_fw.puf.part"
+    meta_file = dest_dir / "big_fw.puf.part.meta"
+    part_file.write_bytes(payload[:resume_at])
+    meta_file.write_text(json.dumps({"size": len(payload), "mtime": mtime}), encoding="utf-8")
+
+    sftp_server.reset_counters()
+    res = engine.execute_job(job_id, trigger_type="manual_job")
+    assert res["status"] == "success"
+    assert res["downloaded_bytes"] == len(payload) - resume_at
+    assert (dest_dir / "big_fw.puf").read_bytes() == payload
+    assert calls == [(len(payload), sftp_module._PREFETCH_MAX_CONCURRENT_REQUESTS)]
+    offsets = [off for (path, off) in sftp_server.read_offsets if path.endswith("big_fw.puf")]
+    assert offsets and min(offsets) == resume_at, f"prefetch must start at offset, got {offsets[:10]}"
+
+
+def test_cancel_large_prefetched_file_stops_worker_and_keeps_part(sftp_server, tmp_path: Path) -> None:
+    payload = b"CANCEL_ME_" * (360 * 1024)  # 3.6 MB -> more than one 64-request window
+    mtime = int(datetime(2026, 9, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+    sftp_server.write_remote_file("firmware/big/big_fw.puf", payload, mtime=mtime)
+    sftp_server.configure_chunk_delay(0.02)
+
+    settings, db, engine, _ = _make_env(tmp_path)
+    db.set_setting("socket_read_timeout_seconds", "5")
+    _, job_id = _make_single_file_job(settings, db, sftp_server, name="prefetch-cancel")
+    started = engine.trigger_async_run(job_id, trigger_type="manual_job")
+    assert started["status"] == "running"
+    part_path = settings.download_dir / "big" / "big_fw.puf.part"
+    meta_path = settings.download_dir / "big" / "big_fw.puf.part.meta"
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        if part_path.exists() and part_path.stat().st_size > 0:
+            break
+        time.sleep(0.01)
+    assert part_path.exists() and meta_path.exists()
+
+    cancel_res = engine.cancel_job(job_id)
+    assert cancel_res is not None and cancel_res["status"] == "cancelling"
+    deadline = time.time() + 10
+    while time.time() < deadline and engine.locks.is_running(job_id):
+        time.sleep(0.02)
+    assert not engine.locks.is_running(job_id)
+    deadline = time.time() + 3
+    while time.time() < deadline and any(t.name == "sftp-prefetch" for t in threading.enumerate()):
+        time.sleep(0.02)
+    assert not [t for t in threading.enumerate() if t.name == "sftp-prefetch"]
+
+    runs = db.list_job_runs(job_id=job_id, limit=5)
+    assert [r for r in runs if r["status"] == "cancelled"]
+    assert part_path.exists() and meta_path.exists()
+    assert not (settings.download_dir / "big" / "big_fw.puf").exists()
+    probe = part_path.with_name("big_fw.puf.part.probe")
+    part_path.rename(probe)
+    probe.rename(part_path)
+
+    sftp_server.configure_chunk_delay(0.0)
+    res = engine.execute_job(job_id, trigger_type="manual_job")
+    assert res["status"] == "success"
+    assert (settings.download_dir / "big" / "big_fw.puf").read_bytes() == payload
+
+
+class _LatencyProxy:
+    """TCP relay adding one-way chunk delay without serializing bursts."""
+
+    def __init__(self, host: str, port: int, delay: float) -> None:
+        self._target = (host, port)
+        self._delay = delay
+        self._stop = threading.Event()
+        self._listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listen.bind(("127.0.0.1", 0))
+        self._listen.listen(8)
+        self._listen.settimeout(0.2)
+        self.port = int(self._listen.getsockname()[1])
+        self._sockets: list[socket.socket] = []
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                client, _ = self._listen.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                upstream = socket.create_connection(self._target, timeout=2)
+            except OSError:
+                client.close()
+                continue
+            for sock in (client, upstream):
+                sock.settimeout(0.2)
+                self._sockets.append(sock)
+            for src, dst in ((client, upstream), (upstream, client)):
+                threading.Thread(target=self._pump, args=(src, dst), daemon=True).start()
+
+    def _pump(self, src: socket.socket, dst: socket.socket) -> None:
+        q: "queue.Queue[tuple[float, bytes] | None]" = queue.Queue()
+
+        def _writer() -> None:
+            while True:
+                item = q.get()
+                if item is None:
+                    return
+                due, data = item
+                wait = due - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                try:
+                    dst.sendall(data)
+                except OSError:
+                    return
+
+        threading.Thread(target=_writer, daemon=True).start()
+        try:
+            while not self._stop.is_set():
+                try:
+                    data = src.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                q.put((time.monotonic() + self._delay, data))
+        finally:
+            q.put(None)
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._listen.close()
+        except OSError:
+            pass
+        for sock in self._sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def test_pipelined_read_throughput_beats_serial_on_latency_link(sftp_server, tmp_path: Path) -> None:
+    payload = bytes((i * 53 + 11) % 256 for i in range(512 * 1024))
+    sftp_server.write_remote_file("firmware/latency.bin", payload)
+    proxy = _LatencyProxy(sftp_server.host, sftp_server.port, delay=0.02)
+    registries = build_registries()
+    conn_row = {
+        "id": "latency-proxy",
+        "protocol": "sftp",
+        "host": "127.0.0.1",
+        "port": proxy.port,
+        "username": sftp_server.username,
+        "password": sftp_server.password,
+        "auth_type": "password",
+        "timeout_seconds": 10,
+    }
+    ctx = TransportConnectContext(
+        conn_row=conn_row,
+        proxy_cfg=NetworkProxyConfig(),
+        dialers=registries.dialers,
+        timeout_seconds=10.0,
+        socket_read_timeout_seconds=10.0,
+        options={"auth_type": "password", "password": sftp_server.password},
+    )
+    session = registries.transports.get("sftp").create_session(ctx)
+
+    def _read_all(file_size: int | None) -> tuple[bytes, float]:
+        started = time.perf_counter()
+        with session.open_reader("/firmware/latency.bin", offset=0, file_size=file_size) as reader:
+            chunks: list[bytes] = []
+            while True:
+                chunk = reader.read(64 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks), time.perf_counter() - started
+
+    try:
+        pipelined_bytes, pipelined_elapsed = _read_all(len(payload))
+        serial_bytes, serial_elapsed = _read_all(None)
+    finally:
+        session.close()
+        proxy.close()
+
+    assert pipelined_bytes == payload
+    assert serial_bytes == payload
+    assert serial_elapsed > pipelined_elapsed * 2.0, (
+        f"expected pipelined read ({pipelined_elapsed:.3f}s) to beat serial ({serial_elapsed:.3f}s)"
+    )

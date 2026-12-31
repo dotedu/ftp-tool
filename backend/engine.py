@@ -770,7 +770,9 @@ class SyncEngine:
                                 )
                         with part_path.open(mode) as out_f:
                             try:
-                                with session.open_reader(entry.full_path, offset=offset) as reader:
+                                with session.open_reader(
+                                    entry.full_path, offset=offset, file_size=entry.size
+                                ) as reader:
                                     while True:
                                         if cancel_event.is_set():
                                             raise TransferCancelledError("Job cancelled during transfer")

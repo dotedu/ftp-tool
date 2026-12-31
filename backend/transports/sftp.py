@@ -14,6 +14,7 @@ import threading
 from typing import Any, BinaryIO, Mapping
 
 import paramiko
+from paramiko.sftp import CMD_READ, int64
 
 from ..dialers.router import RouteDecision, open_routed_socket
 from .base import (
@@ -32,6 +33,13 @@ from .base import (
 )
 
 logger = logging.getLogger("fileflow.transport.sftp")
+
+# Pipelined SFTP reads: 64 in-flight requests x 32 KiB SFTPFile.MAX_REQUEST_SIZE = 2 MiB bound.
+_PREFETCH_MIN_BYTES = 64 * 1024
+_PREFETCH_MAX_CONCURRENT_REQUESTS = 64
+_PREFETCH_WAIT_SECONDS = 0.005
+_SSH_WINDOW_SIZE = 4 * 1024 * 1024
+_SSH_MAX_PACKET_SIZE = 32768
 
 
 def compute_ssh_key_fingerprint(key: paramiko.PKey) -> str:
@@ -75,23 +83,110 @@ def load_paramiko_pkey(
     raise RemoteConnectionError(f"Unable to parse SSH private key: {last_err}")
 
 
+class _PrefetchControlledSftpFile(paramiko.SFTPFile):
+    """Paramiko SFTPFile whose prefetch worker can be stopped deterministically.
+
+    Paramiko 3.5.1's ``_prefetch_thread`` loops over every chunk and has no
+    cancellation hook; on early close (cancel, timeout, error) a worker blocked
+    on ``max_concurrent_requests`` spins forever because nobody drains the
+    responses.  This override keeps the same bounded window but exits promptly
+    when ``abort_prefetch()`` is called or the file is closed.
+    """
+
+    def _init_prefetch_control(self) -> None:
+        self._prefetch_stop = threading.Event()
+        self._prefetch_worker: threading.Thread | None = None
+
+    def _start_prefetch(self, chunks: Any, max_concurrent_requests: Any = None) -> None:
+        if not hasattr(self, "_prefetch_stop"):
+            self._init_prefetch_control()
+        self._prefetching = True
+        self._prefetch_done = False
+        worker = threading.Thread(
+            target=self._prefetch_thread,
+            args=(chunks, max_concurrent_requests),
+            name="sftp-prefetch",
+            daemon=True,
+        )
+        self._prefetch_worker = worker
+        worker.start()
+
+    def _prefetch_thread(self, chunks: Any, max_concurrent_requests: Any) -> None:
+        stop = self._prefetch_stop
+        for offset, length in chunks:
+            while True:
+                if stop.is_set() or self._closed:
+                    return
+                if max_concurrent_requests is None:
+                    break
+                with self._prefetch_lock:
+                    if len(self._prefetch_extents) < max_concurrent_requests:
+                        break
+                if stop.wait(_PREFETCH_WAIT_SECONDS):
+                    return
+            if stop.is_set() or self._closed:
+                return
+            try:
+                num = self.sftp._async_request(
+                    self, CMD_READ, self.handle, int64(offset), int(length)
+                )
+            except Exception:
+                return
+            with self._prefetch_lock:
+                self._prefetch_extents[num] = (offset, length)
+
+    def abort_prefetch(self) -> None:
+        stop = getattr(self, "_prefetch_stop", None)
+        if stop is not None:
+            stop.set()
+        worker = getattr(self, "_prefetch_worker", None)
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
+
+
+def _enable_prefetch_control(sftp_file: Any) -> None:
+    if isinstance(sftp_file, paramiko.SFTPFile) and not isinstance(
+        sftp_file, _PrefetchControlledSftpFile
+    ):
+        sftp_file.__class__ = _PrefetchControlledSftpFile
+        sftp_file._init_prefetch_control()
+
+
+class _SftpClient(paramiko.SFTPClient):
+    def open(self, filename: str, mode: str = "r", bufsize: int = -1) -> Any:
+        sftp_file = super().open(filename, mode, bufsize)
+        _enable_prefetch_control(sftp_file)
+        return sftp_file
+
+    file = open
+
+
 class _SftpReader:
-    def __init__(self, sftp_file: Any) -> None:
+    def __init__(self, sftp_file: Any, *, prefetched: bool = False) -> None:
         self._rf = sftp_file
+        self._prefetched = prefetched
+        self._closed = False
 
     def __enter__(self) -> "_SftpReader":
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        try:
-            self._rf.close()
-        except Exception:
-            pass
+        self.close()
 
     def read(self, n: int) -> bytes:
         return self._rf.read(n)
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._prefetched:
+            abort = getattr(self._rf, "abort_prefetch", None)
+            if abort is not None:
+                try:
+                    abort()
+                except Exception:
+                    pass
         try:
             self._rf.close()
         except Exception:
@@ -161,15 +256,31 @@ class SftpSession(RemoteSession):
             mtime=int(attr.st_mtime or 0),
         )
 
-    def open_reader(self, remote_path: str, offset: int = 0) -> _SftpReader:
+    def open_reader(
+        self,
+        remote_path: str,
+        offset: int = 0,
+        file_size: int | None = None,
+    ) -> _SftpReader:
         chan = self._sftp.get_channel()
         if chan is not None:
             chan.settimeout(self._read_timeout)
-        logger.debug("SFTP GET %s (offset=%d)", remote_path, offset)
+        logger.debug("SFTP GET %s (offset=%d, size=%s)", remote_path, offset, file_size)
         rf = self._sftp.open(remote_path, "rb")
         if offset > 0:
             rf.seek(offset)
-        return _SftpReader(rf)
+        _enable_prefetch_control(rf)
+        prefetched = False
+        if file_size is not None and hasattr(rf, "prefetch"):
+            remaining = int(file_size) - max(0, int(offset))
+            if remaining >= _PREFETCH_MIN_BYTES:
+                # Paramiko prefetches from self._realpos, so offset > 0 resumes there.
+                rf.prefetch(
+                    file_size=int(file_size),
+                    max_concurrent_requests=_PREFETCH_MAX_CONCURRENT_REQUESTS,
+                )
+                prefetched = True
+        return _SftpReader(rf, prefetched=prefetched)
 
     def delete_file(self, remote_path: str) -> None:
         logger.debug("SFTP REMOVE %s", remote_path)
@@ -238,7 +349,7 @@ class SftpSharedHandle(SharedTransportHandle):
     def open_session(self, ctx: TransportConnectContext) -> RemoteSession:
         if self._aborted.is_set() or not self._transport.is_active():
             raise RemoteConnectionError("Shared SFTP transport is not active")
-        sftp = paramiko.SFTPClient.from_transport(self._transport)
+        sftp = _SftpClient.from_transport(self._transport)
         if sftp is None:
             raise RemoteConnectionError("Failed to open SFTP subsystem channel")
         return SftpSession(sftp, read_timeout=self._read_timeout, shared_handle=self)
@@ -380,7 +491,11 @@ class SftpTransportFactory(TransportFactory):
         except Exception as exc:
             raise RemoteConnectionError(f"Failed to connect to SFTP {host}:{port}: {exc}") from exc
 
-        transport = paramiko.Transport(sock)
+        transport = paramiko.Transport(
+            sock,
+            default_window_size=_SSH_WINDOW_SIZE,
+            default_max_packet_size=_SSH_MAX_PACKET_SIZE,
+        )
         transport.banner_timeout = timeout
         transport.auth_timeout = timeout
         pinned_type = conn.get("host_key_type")

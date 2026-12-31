@@ -97,8 +97,17 @@ class RemoteSession(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def open_reader(self, remote_path: str, offset: int = 0) -> Any:
-        """Return a context manager yielding a binary stream positioned at `offset`."""
+    def open_reader(
+        self,
+        remote_path: str,
+        offset: int = 0,
+        file_size: int | None = None,
+    ) -> Any:
+        """Return a context manager yielding a binary stream positioned at `offset`.
+
+        `file_size`, when provided, is the total remote file size; transports may
+        use it to size read-ahead without an extra round-trip.
+        """
         raise NotImplementedError
 
     @abstractmethod

@@ -340,7 +340,12 @@ class FtpSession(RemoteSession):
             mtime=mtime,
         )
 
-    def open_reader(self, remote_path: str, offset: int = 0) -> _FtpReader:
+    def open_reader(
+        self,
+        remote_path: str,
+        offset: int = 0,
+        file_size: int | None = None,
+    ) -> _FtpReader:
         if self._aborted.is_set():
             raise TransferCancelledError("FTP session aborted")
         self._ftp.voidcmd("TYPE I")
