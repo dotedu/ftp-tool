@@ -1,7 +1,8 @@
-﻿# FileFlow Puller - standard Docker bridge network deployment (Synology DSM compatible)
+# FileFlow Puller - standard Docker bridge network deployment (Synology DSM compatible)
 services:
   fileflow-puller:
     image: ghcr.io/dotedu/ftp-tool:latest
+    # 国内免代理拉取备选：image: docker.cnb.cool/glowos/glowos-ftp:latest
     container_name: fileflow-puller
     restart: unless-stopped
     ports:

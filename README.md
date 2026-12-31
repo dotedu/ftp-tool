@@ -50,6 +50,10 @@
 2. `/download`：下载目标根目录（完整支持中文与空格路径，例如 `/volume2/智能公共资源/快思聪/固件:/download`）
 3. `/var/log/fileflow`：滚动日志目录
 
+### 国内免登录高速拉取（CNB 镜像库）
+
+同时提供国内镜像库地址 `docker.cnb.cool/glowos/glowos-ftp:latest`，与 `ghcr.io/dotedu/ftp-tool:latest` 由同一个 GitHub Actions 工作流在同一次多架构构建中推送，均支持 `linux/amd64` 与 `linux/arm64`。公开仓库无需登录即可直接拉取，国内可免代理高速下载；若部署设备误带失效 Token 执行过 `docker login docker.cnb.cool`，会被 CNB 拦截，先执行 `docker logout docker.cnb.cool` 再拉取。将 `docker-compose.yml` 中 `image:` 一行替换为国内地址（文件内已附注释备选行），再执行 `docker compose pull && docker compose up -d`。
+
 主流程仅需一份 `docker-compose.yml`：
 
 ```bash
@@ -85,7 +89,8 @@ docker compose pull && docker compose up -d
 ### 首次发布镜像
 
 1. 在 GitHub 创建仓库并推送代码到 `main` 分支，或推送语义化版本标签（如 `git tag v1.0.0 && git push origin v1.0.0`）。
-2. `.github/workflows/docker-publish.yml` 自动触发：`verify` job 先运行前端 lint/构建与后端自动化测试，通过后 `docker` job 构建并推送 `linux/amd64` 与 `linux/arm64` 镜像到 `ghcr.io/dotedu/ftp-tool`。
+2. `.github/workflows/docker-publish.yml` 自动触发：`verify` job 先运行前端 lint/构建与后端自动化测试，通过后 `docker` job 在一次多架构构建中推送 `linux/amd64` 与 `linux/arm64` 镜像到 `ghcr.io/dotedu/ftp-tool` 与 `docker.cnb.cool/glowos/glowos-ftp`。
+   - 双推开关：GitHub Repository Secret `CNB_TOKEN` 为 CNB 访问令牌，最小权限为 `registry-package` 读写，登录用户名固定为 `cnb`；未配置该 Secret 或 Pull Request 事件时仅构建/推送 GHCR，不影响现有行为。
 3. 标签规则：`main` 分支生成 `latest` 与 `sha-*`；`v*` 标签生成 `major.minor.patch`、`major.minor` 与 `latest`；Pull Request 仅执行门禁与构建校验，不推送镜像。
 4. 首次发布后，如果 GitHub 仓库为私有，请在 GitHub 的 Package settings 中确认 `ftp-tool` 包已关联该仓库，或按需将包可见性设为 Public。
 
