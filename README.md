@@ -73,6 +73,15 @@ docker compose pull && docker compose up -d
 
 若后续由仓库自动发布且包为公开，可直接执行 `docker compose pull && docker compose up -d`，无需登录。
 
+### 接入群晖日志中心（可选）
+
+应用默认输出 3 路日志：`stdout`（群晖 Container Manager 容器日志页）、`/var/log/fileflow/agent.log`（滚动文件）与 SQLite/SSE（Web「运行日志」页）。如需将容器日志同时转发至群晖 DSM「日志中心」：
+
+1. 在 DSM **日志中心 → 日志接收 → 新增**，启用 Syslog 接收（UDP `514`，BSD / `rfc3164` 格式）。
+2. 取消 `docker-compose.yml` 中 `logging:` 配置段注释，将 `<SYNOLOGY_IP>` 替换为群晖实际 IP 后重建容器（`docker compose up -d`）。
+
+切换为 Docker `syslog` 驱动后，Container Manager 自带容器日志页不再保留输出，Web「运行日志」页与 `/var/log/fileflow/agent.log` 不受影响。
+
 ### 首次发布镜像
 
 1. 在 GitHub 创建仓库并推送代码到 `main` 分支，或推送语义化版本标签（如 `git tag v1.0.0 && git push origin v1.0.0`）。

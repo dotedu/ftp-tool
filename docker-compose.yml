@@ -29,3 +29,12 @@ services:
       - "/volume2/智能公共资源/快思聪/固件:/download"
       # 3. Persistent rolling logs
       - ./logs:/var/log/fileflow
+    # Optional: forward container logs to Synology Log Center via Docker syslog driver.
+    # Replace <SYNOLOGY_IP> and enable Syslog reception (UDP/514, BSD/rfc3164) in DSM Log Center first.
+    # Note: enabling this stops Container Manager's built-in container log tab; Web UI logs and agent.log stay intact.
+    # logging:
+    #   driver: syslog
+    #   options:
+    #     syslog-address: "udp://<SYNOLOGY_IP>:514"
+    #     syslog-format: "rfc3164"
+    #     tag: "fileflow-puller"
