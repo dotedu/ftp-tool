@@ -234,15 +234,27 @@ class ProgressTracker:
         self._file_base = 0
         self._file_started = time.monotonic()
         self._last_emit = 0.0
+        self._planned_by_rule: dict[str, int] = {}
         self._flush_locked()
 
     def _flush_locked(self) -> None:
         self._locks.update_snapshot(self._job_id, self._snap)
 
-    def set_rule(self, rule_name: str, planned_files: int) -> None:
+    def set_rule(
+        self,
+        rule_name: str,
+        planned_files: int,
+        *,
+        rule_key: str | None = None,
+    ) -> None:
+        # files_completed accumulates across all rules in the run, so files_total
+        # must be the sum over every rule's planned count rather than the latest
+        # rule's count (parallel rules race to set the snapshot).
+        key = rule_key if rule_key is not None else f"name:{rule_name}"
         with self._lock:
             self._snap["current_rule"] = rule_name
-            self._snap["files_total"] = int(planned_files)
+            self._planned_by_rule[key] = max(0, int(planned_files))
+            self._snap["files_total"] = sum(self._planned_by_rule.values())
             self._flush_locked()
 
     def start_file(self, filename: str, rule_name: str, total_bytes: int, offset: int) -> None:
@@ -974,7 +986,7 @@ class SyncEngine:
                     raise TransferCancelledError("Job cancelled during directory enumeration")
                 summary.pruned_dirs = pruned_dirs
                 summary.scanned_files = len(enumerated)
-                progress.set_rule(rule.name, len(enumerated))
+                progress.set_rule(rule.name, len(enumerated), rule_key=rule.id)
 
                 remaining_bytes = sum(e.size for e, _ in enumerated)
                 for entry, rel_path in enumerated:

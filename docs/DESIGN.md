@@ -174,6 +174,7 @@
 ### 5.1 流式分块与实时进度
 
 - 所有下载以 `64 KB` 分块流式读取并写入 `.part` 临时文件；每块更新 `ProgressTracker` 快照（`current_file`、`current_rule`、`file_downloaded_bytes`、`file_total_bytes`、`percent`、`speed_bps`、`eta_seconds`、`files_completed`、`files_total`、`downloaded_files`、`downloaded_bytes`），并暴露在 `/api/overview` 的 `active_runs`。
+- 文件计数口径：`files_total` 是同一次运行中所有已枚举规则的待处理文件数之和（每条规则以其 `rule_id` 计入一次，重枚举覆盖该规则自身的计划数）；`files_completed` 是本次运行已结束处理的文件数（含跳过、去重命中与失败），始终满足 `0 <= files_completed <= files_total`；串行与 `parallel` 模式一致，不因规则切换或并行设置而覆盖/重复累加。
 - 速度 = 当前文件已传输字节增量 / 已耗时；ETA = 剩余字节 / 速度；无有效速度时 `eta_seconds=null`。
 
 ### 5.2 读超时看门狗
