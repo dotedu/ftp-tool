@@ -1,0 +1,628 @@
+"""Real headless Edge CDP gate: four viewports x two themes across all console views and drawers."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import urllib.request
+
+import pytest
+from websockets.sync.client import connect as ws_connect
+import uvicorn
+
+from backend.main import create_app
+from backend.models import (
+    ConnectionPayload,
+    DirectoryRulePayload,
+    JobExecutionConfig,
+    JobPayload,
+    NetworkRoutingRule,
+    NotifierPayload,
+)
+from backend.settings import Settings
+
+
+VIEWPORTS = [(1440, 900), (1024, 768), (768, 1024), (390, 844)]
+THEMES = ["light", "dark"]
+
+AUDIT_JS = r"""
+(() => {
+  const vw = window.innerWidth;
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const doc = document.documentElement;
+  const body = document.body;
+  const overflow = Math.max(doc.scrollWidth, body.scrollWidth) > vw + 1;
+
+  const interactive = [...document.querySelectorAll('button,input,select,textarea,a[href],[role="combobox"]')].filter(visible);
+  const groupSelector = '.gs-form-actions,.gs-drawer-footer,.gs-modal-footer,.gs-inline-actions,.gs-segmented,.gs-rule-actions,.cell-actions-inner,.gs-active-run-head,.gs-switch-row,.gs-bottom-nav,.gs-nav,.gs-topbar-actions,.gs-tabs,.gs-page-actions,.gs-rule-editor-head,.gs-test-result-line,.gs-topbar,.gs-drawer-header,.gs-toggle-inline,.gs-form-grid';
+  const groups = new Map();
+  interactive.forEach((el) => {
+    const group = el.closest(groupSelector);
+    if (!group) return;
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(el);
+  });
+  const overlaps = [];
+  groups.forEach((items) => {
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i], b = items[j];
+        if (a.contains(b) || b.contains(a)) continue;
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        const ow = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+        const oh = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+        if (ow > 1 && oh > 1) {
+          overlaps.push(`${a.tagName}.${a.className}|${b.tagName}.${b.className}`);
+          if (overlaps.length > 5) break;
+        }
+      }
+      if (overlaps.length > 5) break;
+    }
+  });
+
+  const tableIssues = [];
+  document.querySelectorAll('table').forEach((t) => {
+    if (!visible(t)) return;
+    const wrap = t.closest('.table-wrap');
+    if (!wrap) {
+      tableIssues.push('table missing .table-wrap');
+      return;
+    }
+    const tr = t.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+    if (tr.right > wr.right + 1 || tr.left < wr.left - 1) {
+      tableIssues.push(`table overflow ${Math.round(tr.right)}>${Math.round(wr.right)}`);
+    }
+  });
+
+  const allowedFonts = new Set(['28px', '24px', '22px', '18px', '16px', '15px', '14px', '12px', '11px']);
+  const fontIssues = [];
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (!node.textContent || !node.textContent.trim()) continue;
+    const el = node.parentElement;
+    if (!el || !visible(el)) continue;
+    const fs = getComputedStyle(el).fontSize;
+    if (!allowedFonts.has(fs)) {
+      fontIssues.push(`${el.tagName}.${String(el.className).slice(0, 40)}:${fs}:${node.textContent.trim().slice(0, 16)}`);
+      if (fontIssues.length > 5) break;
+    }
+  }
+
+  const primaries = [...document.querySelectorAll('.gs-btn-primary')].filter((el) => visible(el) && !el.closest('[role="dialog"]'));
+
+  const nestedCards = [];
+  document.querySelectorAll('.canvas').forEach((card) => {
+    if (!visible(card)) return;
+    const cs = getComputedStyle(card);
+    const isCard = parseFloat(cs.borderTopWidth) > 0 && parseFloat(cs.borderTopLeftRadius) >= 12 && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent';
+    if (!isCard) return;
+    const cardBg = cs.backgroundColor;
+    card.querySelectorAll('*').forEach((el) => {
+      if (!visible(el) || el.closest('[role="dialog"]')) return;
+      const s = getComputedStyle(el);
+      if (parseFloat(s.borderTopWidth) > 0 && parseFloat(s.borderTopLeftRadius) >= 12 && s.backgroundColor === cardBg && el.tagName !== 'TR' && el.tagName !== 'TD' && el.tagName !== 'TH') {
+        nestedCards.push(`${el.tagName}.${el.className}`);
+      }
+    });
+  });
+
+  let kpiEmptyGraySlot = 0;
+  document.querySelectorAll('.gs-kpi-grid').forEach((g) => {
+    const s = getComputedStyle(g);
+    const transparent = s.backgroundColor === 'rgba(0, 0, 0, 0)' || s.backgroundColor === 'transparent';
+    if (s.rowGap !== '0px' || s.columnGap !== '0px' || !transparent) kpiEmptyGraySlot += 1;
+    if (g.querySelectorAll('.gs-kpi-cell').length === 0) kpiEmptyGraySlot += 1;
+  });
+
+  let mobileStrayHorizontalBorder = 0;
+  let mobileActionBtnShift = 0;
+  if (vw <= 767) {
+    document.querySelectorAll('.canvas--list').forEach((c) => {
+      const s = getComputedStyle(c);
+      if (parseFloat(s.borderTopWidth) > 0 || parseFloat(s.borderBottomWidth) > 0) mobileStrayHorizontalBorder += 1;
+      c.querySelectorAll(':scope > .canvas-header, :scope > .canvas-toolbar, :scope > .canvas-footer, :scope > .table-count').forEach((el) => {
+        if (!visible(el)) return;
+        const es = getComputedStyle(el);
+        if (parseFloat(es.borderTopWidth) > 0 || parseFloat(es.borderBottomWidth) > 0) mobileStrayHorizontalBorder += 1;
+      });
+    });
+    document.querySelectorAll('table.table--cards tbody tr').forEach((tr) => {
+      if (!visible(tr)) return;
+      const actionTd = tr.querySelector('td.cell-actions');
+      if (!actionTd || !visible(actionTd)) return;
+      const btn = actionTd.querySelector('.cell-actions-inner button');
+      if (!btn) return;
+      const valueTds = [...tr.querySelectorAll('td')].filter((td) => !td.classList.contains('cell-actions') && visible(td));
+      let valueEl = null;
+      for (const td of valueTds) {
+        const child = td.querySelector('span,select,input,button,a');
+        if (child) { valueEl = child; break; }
+      }
+      if (!valueEl && valueTds[0]) valueEl = valueTds[0];
+      if (!valueEl) return;
+      const a = btn.getBoundingClientRect().left;
+      const b = valueEl.getBoundingClientRect().left;
+      mobileActionBtnShift = Math.max(mobileActionBtnShift, Math.abs(a - b));
+    });
+  }
+
+  const h1Visible = [...document.querySelectorAll('h1')].filter(visible).length;
+  const headers = [...document.querySelectorAll('.gs-page-header')].filter(visible).length;
+  return {
+    overflow,
+    overlaps,
+    tableIssues,
+    fontIssues,
+    primaryCount: primaries.length,
+    nestedCards,
+    kpiEmptyGraySlot,
+    mobileStrayHorizontalBorder,
+    mobileActionBtnShift,
+    h1Visible,
+    headers,
+    scrollWidth: Math.max(doc.scrollWidth, body.scrollWidth),
+    innerWidth: vw,
+    theme: document.documentElement.getAttribute('data-theme'),
+    dialogOpen: !!document.querySelector('[role="dialog"]'),
+    bodySurface: document.body.getAttribute('data-surface'),
+  };
+})()
+"""
+
+
+class CDP:
+    def __init__(self, ws) -> None:
+        self.ws = ws
+        self.next_id = 0
+        self.events: list[dict] = []
+
+    def send(self, method: str, params: dict | None = None) -> dict:
+        self.next_id += 1
+        req_id = self.next_id
+        self.ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
+        while True:
+            raw = self.ws.recv(timeout=30)
+            msg = json.loads(raw)
+            if msg.get("id") == req_id:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                return msg.get("result", {})
+            self.events.append(msg)
+
+    def drain(self) -> None:
+        while True:
+            try:
+                raw = self.ws.recv(timeout=0.05)
+            except TimeoutError:
+                break
+            except Exception:
+                break
+            self.events.append(json.loads(raw))
+
+    def clear_events(self) -> None:
+        self.drain()
+        self.events.clear()
+
+    def errors(self) -> list[str]:
+        self.drain()
+        out: list[str] = []
+        for ev in self.events:
+            method = ev.get("method")
+            params = ev.get("params", {})
+            if method == "Runtime.exceptionThrown":
+                out.append(f"pageerror: {params.get('exceptionDetails', {}).get('text')}")
+            elif method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+                args = params.get("args", [])
+                text = " ".join(str(a.get("value", a.get("description", ""))) for a in args)
+                out.append(f"console.error: {text[:200]}")
+            elif method == "Network.responseReceived":
+                resp = params.get("response", {})
+                if int(resp.get("status", 0)) >= 400:
+                    out.append(f"http {resp.get('status')}: {resp.get('url')}")
+            elif method == "Log.entryAdded":
+                entry = params.get("entry", {})
+                if entry.get("level") == "error":
+                    out.append(f"log: {entry.get('text')}")
+        return out
+
+    def eval(self, expression: str):
+        res = self.send(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": True},
+        )
+        if res.get("exceptionDetails"):
+            raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
+        return res.get("result", {}).get("value")
+
+
+def _free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _edge_path() -> str:
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    for c in candidates:
+        if Path(c).exists():
+            return c
+    raise RuntimeError("Microsoft Edge not found")
+
+
+def _seed_app_data(app, settings: Settings) -> None:
+    db = app.state.db
+    reg = app.state.registries
+    sftp_conn = db.create_connection(
+        ConnectionPayload(
+            name="实验室 SFTP",
+            protocol="sftp",
+            host="192.168.10.20",
+            port=22,
+            username="sync",
+            password="DemoConnectionPassword",
+            auth_type="password",
+            proxy_policy="auto",
+            max_concurrent_sessions=3,
+            timeout_seconds=30,
+        )
+    )
+    db.pin_connection_host_key(
+        sftp_conn["id"],
+        key_type="ssh-ed25519",
+        key_base64="AAAAC3NzaC1lZDI1NTE5AAAAIDemoHostKeyMaterial",
+        fingerprint="SHA256:DemoFingerprintAbCdEfGhIjKlMnOpQrStUvWxYz1234567",
+    )
+    db.create_connection(
+        ConnectionPayload(
+            name="本地 FTP",
+            protocol="ftp",
+            host="192.168.10.21",
+            port=21,
+            username="ftpuser",
+            password="DemoFtpPassword",
+            auth_type="password",
+            proxy_policy="direct",
+            passive_mode=True,
+            encoding="utf-8",
+            max_concurrent_sessions=2,
+        )
+    )
+    job = db.create_job(
+        JobPayload(
+            name="固件同步",
+            enabled=True,
+            schedule="*/30 * * * *",
+            connection_ref=sftp_conn["id"],
+            execution=JobExecutionConfig(mode="serial", retry_count=3, retry_delay_seconds=3.0, timeout_seconds=60),
+            directory_rules=[
+                DirectoryRulePayload(
+                    name="主固件",
+                    remote_path="/firmware/cp4",
+                    target_subdir="cp4",
+                    recursive=True,
+                    exclude_dirs=["archive"],
+                    include=["*.puf"],
+                ),
+                DirectoryRulePayload(
+                    name="备用固件",
+                    remote_path="/firmware/rmc4",
+                    target_subdir="rmc4",
+                    recursive=False,
+                ),
+            ],
+        ),
+        settings.download_dir,
+    )
+    run_id = db.create_job_run(job_id=job.id, job_name=job.name, trigger_type="schedule")
+    db.finish_job_run(
+        run_id,
+        job_id=job.id,
+        status="success",
+        scanned_files=8,
+        downloaded_files=3,
+        downloaded_bytes=184320,
+        skipped_files=5,
+        failed_files=0,
+        pruned_dirs=1,
+        error_message=None,
+        summary={"duration_seconds": 2.4, "rules": []},
+    )
+    fail_run_id = db.create_job_run(job_id=job.id, job_name=job.name, trigger_type="manual_job")
+    db.finish_job_run(
+        fail_run_id,
+        job_id=job.id,
+        status="failed",
+        scanned_files=2,
+        downloaded_files=0,
+        downloaded_bytes=0,
+        skipped_files=0,
+        failed_files=2,
+        pruned_dirs=0,
+        error_message="connection refused",
+        summary={"rules": []},
+    )
+    proxy_cfg = db.get_network_proxy_config()
+    proxy_cfg.enabled = True
+    proxy_cfg.host = "192.168.50.2"
+    proxy_cfg.port = 7890
+    proxy_cfg.rules.append(
+        NetworkRoutingRule(type="domain_suffix", pattern="corp.example", action="PROXY", remark="公司域名")
+    )
+    db.save_network_proxy_config(proxy_cfg)
+    notifier_cap = reg.notifiers.capabilities()[0]
+    db.create_notifier(
+        NotifierPayload(
+            name="运维群通知",
+            channel_type=notifier_cap.channel_type,
+            enabled=True,
+            proxy_policy="auto",
+            config={
+                "webhook_url": "https://example.invalid/hook",
+                "events": ["job.new_files_synced", "job.failed"],
+            },
+        ),
+        notifier_cap.secret_fields,
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    for idx, (level, msg) in enumerate(
+        [
+            ("INFO", "Job 固件同步 started"),
+            ("INFO", "Rule 主固件 scanned 8 files"),
+            ("WARNING", "Retry attempt 1/4"),
+            ("ERROR", "connection refused"),
+            ("INFO", "Job 固件同步 completed"),
+        ]
+    ):
+        db.append_log_entry(
+            {
+                "timestamp": now,
+                "level": level,
+                "logger": "fileflow.engine",
+                "job_id": job.id,
+                "job_name": job.name,
+                "rule_id": job.directory_rules[idx % len(job.directory_rules)].id,
+                "rule_name": job.directory_rules[idx % len(job.directory_rules)].name,
+                "run_id": run_id,
+                "message": msg,
+            }
+        )
+
+
+def _wait_until(cdp: CDP, expression: str, timeout: float = 10.0) -> None:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = cdp.eval(expression)
+            if last:
+                return
+        except Exception as exc:
+            last = str(exc)
+        time.sleep(0.05)
+    raise AssertionError(f"timeout waiting for {expression!r} (last={last!r})")
+
+
+def _click_text(cdp: CDP, text: str, *, scope: str = "document") -> None:
+    expr = f"""
+(() => {{
+  const root = {scope};
+  const els = [...root.querySelectorAll('button,a')];
+  const el = els.find((e) => {{
+    const r = e.getBoundingClientRect();
+    const s = getComputedStyle(e);
+    if (r.width <= 0 || r.height <= 0 || s.display === 'none' || s.visibility === 'hidden') return false;
+    return e.textContent.replace(/\\s+/g, ' ').trim() === {json.dumps(text)} || e.getAttribute('aria-label') === {json.dumps(text)};
+  }});
+  if (!el) return false;
+  el.click();
+  return true;
+}})()
+"""
+    if not cdp.eval(expr):
+        raise AssertionError(f"button not found: {text}")
+
+
+def _audit(cdp: CDP) -> dict:
+    return cdp.eval(AUDIT_JS)
+
+
+def _assert_audit(metrics: dict, context: str, failures: list[str], *, expect_dialog: bool | None = None) -> None:
+    loc = f"[{context}]"
+    if metrics.get("bodySurface") != "console":
+        failures.append(f"{loc} body[data-surface] != console")
+    if not metrics.get("theme"):
+        failures.append(f"{loc} missing data-theme")
+    if metrics.get("overflow"):
+        failures.append(f"{loc} horizontal overflow scrollWidth={metrics.get('scrollWidth')} innerWidth={metrics.get('innerWidth')}")
+    if metrics.get("overlaps"):
+        failures.append(f"{loc} overlapping controls: {metrics['overlaps']}")
+    if metrics.get("tableIssues"):
+        failures.append(f"{loc} table wrap issues: {metrics['tableIssues']}")
+    if metrics.get("fontIssues"):
+        failures.append(f"{loc} illegal font sizes: {metrics['fontIssues']}")
+    if int(metrics.get("primaryCount", 0)) > 1:
+        failures.append(f"{loc} primary CTA count {metrics.get('primaryCount')} > 1")
+    if metrics.get("nestedCards"):
+        failures.append(f"{loc} nested cards: {metrics['nestedCards']}")
+    if int(metrics.get("kpiEmptyGraySlot", 0)) != 0:
+        failures.append(f"{loc} kpiEmptyGraySlot={metrics.get('kpiEmptyGraySlot')}")
+    if int(metrics.get("mobileStrayHorizontalBorder", 0)) != 0:
+        failures.append(f"{loc} mobileStrayHorizontalBorder={metrics.get('mobileStrayHorizontalBorder')}")
+    if float(metrics.get("mobileActionBtnShift", 0)) >= 4:
+        failures.append(f"{loc} mobileActionBtnShift={metrics.get('mobileActionBtnShift')}")
+    if int(metrics.get("h1Visible", 0)) > 1:
+        failures.append(f"{loc} visible h1 count {metrics.get('h1Visible')} > 1")
+    if int(metrics.get("headers", 0)) > 1:
+        failures.append(f"{loc} visible page headers {metrics.get('headers')} > 1")
+    if expect_dialog is True and not metrics.get("dialogOpen"):
+        failures.append(f"{loc} expected open dialog/drawer")
+    if expect_dialog is False and metrics.get("dialogOpen"):
+        failures.append(f"{loc} unexpected open dialog/drawer")
+
+
+def test_ui_v162_four_viewports_two_themes_browser_gate(tmp_path: Path) -> None:
+    dist_index = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "index.html"
+    assert dist_index.exists(), "frontend/dist not built; run pnpm build before pytest"
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        download_dir=tmp_path / "download",
+        log_dir=tmp_path / "logs",
+        db_path=tmp_path / "data" / "fileflow.db",
+        log_file=tmp_path / "logs" / "agent.log",
+        auth_enabled=False,
+    )
+    settings.ensure_directories()
+    app = create_app(settings)
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and not server.started:
+        time.sleep(0.05)
+    assert server.started, "uvicorn test server failed to start"
+    _seed_app_data(app, settings)
+    base_url = f"http://127.0.0.1:{port}/"
+
+    profile_dir = tmp_path / "edge-profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    edge = None
+    ws = None
+    failures: list[str] = []
+    try:
+        edge = subprocess.Popen(
+            [
+                _edge_path(),
+                "--headless=new",
+                "--remote-debugging-port=0",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--noerrdialogs",
+                "--do-not-de-elevate",
+                "--disable-gpu",
+                "--disable-extensions",
+                "--hide-scrollbars",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        port_file = profile_dir / "DevToolsActivePort"
+        deadline = time.time() + 20
+        while time.time() < deadline and not port_file.exists():
+            time.sleep(0.05)
+        assert port_file.exists(), "Edge did not expose DevToolsActivePort"
+        devtools_port = int(port_file.read_text(encoding="utf-8").splitlines()[0].strip())
+        deadline = time.time() + 10
+        ws_url = None
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{devtools_port}/json/list", timeout=2) as resp:
+                    targets = json.loads(resp.read().decode("utf-8"))
+                pages = [t for t in targets if t.get("type") == "page"]
+                if pages:
+                    ws_url = pages[0]["webSocketDebuggerUrl"]
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert ws_url, "No page target in Edge CDP"
+
+        ws = ws_connect(ws_url, origin=None, proxy=None, max_size=None, open_timeout=15, legacy=True)
+        cdp = CDP(ws)
+        cdp.send("Page.enable")
+        cdp.send("Runtime.enable")
+        cdp.send("Network.enable")
+        cdp.send("Log.enable")
+
+        for width, height in VIEWPORTS:
+            for theme in THEMES:
+                cdp.clear_events()
+                cdp.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": width <= 430},
+                )
+                cdp.send("Page.navigate", {"url": f"{base_url}?case={width}-{height}-{theme}"})
+                _wait_until(cdp, "document.readyState === 'complete' && !!document.querySelector('h1') && document.querySelectorAll('.gs-skeleton').length === 0")
+                if cdp.eval("document.documentElement.getAttribute('data-theme')") != theme:
+                    if cdp.eval("document.documentElement.getAttribute('data-theme')") is None and theme == "light":
+                        pass
+                    else:
+                        _click_text(cdp, "切换暗色" if theme == "dark" else "切换亮色")
+                        _wait_until(cdp, f"document.documentElement.getAttribute('data-theme') === {json.dumps(theme)}")
+                time.sleep(0.15)
+                cdp.drain()
+                for err in cdp.errors():
+                    failures.append(f"[{width}x{height}/{theme}/initial] {err}")
+
+                steps: list[tuple[str, callable, str, bool | None]] = []
+                steps.append(("概览", lambda: _click_text(cdp, "概览"), "document.querySelector('h1')?.textContent === '概览' && !!document.querySelector('.gs-kpi-grid')", False))
+                steps.append(("同步任务", lambda: _click_text(cdp, "同步任务"), "document.querySelector('h1')?.textContent === '同步任务' && document.querySelectorAll('.gs-skeleton').length === 0", False))
+                steps.append(("新建任务抽屉", lambda: _click_text(cdp, "新建任务"), "!!document.querySelector('[role=\"dialog\"]')", True))
+                steps.append(("关闭任务抽屉", lambda: _click_text(cdp, "取消", scope="document.querySelector('[role=\"dialog\"]')"), "!document.querySelector('[role=\"dialog\"]')", False))
+                steps.append(("连接配置", lambda: _click_text(cdp, "连接配置"), "document.querySelector('h1')?.textContent === '连接配置' && document.querySelectorAll('.gs-skeleton').length === 0", False))
+                steps.append(("运行日志", lambda: _click_text(cdp, "运行日志"), "document.querySelector('h1')?.textContent === '运行日志' && document.querySelectorAll('.gs-skeleton').length === 0", False))
+                steps.append(("系统设置-旁路由", lambda: _click_text(cdp, "系统设置"), "document.querySelector('h1')?.textContent === '系统设置' && !document.querySelector('.gs-skeleton') && document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '旁路由'", False))
+                steps.append(("系统设置-通知推送", lambda: _click_text(cdp, "通知推送"), "document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '通知推送' && document.querySelectorAll('.gs-skeleton').length === 0", False))
+                steps.append(("新增渠道抽屉", lambda: _click_text(cdp, "新增渠道"), "!!document.querySelector('[role=\"dialog\"]')", True))
+                steps.append(("关闭渠道抽屉", lambda: _click_text(cdp, "取消", scope="document.querySelector('[role=\"dialog\"]')"), "!document.querySelector('[role=\"dialog\"]')", False))
+                steps.append(("系统设置-存储安全", lambda: _click_text(cdp, "存储安全"), "document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '存储安全' && !!document.querySelector('.gs-kv-grid') && document.querySelectorAll('.gs-skeleton').length === 0", False))
+
+                for label, action, wait_expr, expect_dialog in steps:
+                    cdp.clear_events()
+                    action()
+                    _wait_until(cdp, wait_expr)
+                    time.sleep(0.12)
+                    cdp.drain()
+                    context = f"{width}x{height}/{theme}/{label}"
+                    metrics = _audit(cdp)
+                    _assert_audit(metrics, context, failures, expect_dialog=expect_dialog)
+                    for err in cdp.errors():
+                        failures.append(f"[{context}] {err}")
+                if failures:
+                    break
+            if failures:
+                break
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
+        if edge is not None:
+            try:
+                edge.terminate()
+                edge.wait(timeout=5)
+            except Exception:
+                try:
+                    edge.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(profile_dir, ignore_errors=True)
+        try:
+            server.should_exit = True
+            thread.join(timeout=8)
+        except Exception:
+            pass
+
+    assert not failures, "UI browser gate failures:\n" + "\n".join(failures[:40])

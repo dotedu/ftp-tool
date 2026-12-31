@@ -1,0 +1,31 @@
+﻿# FileFlow Puller - standard Docker bridge network deployment (Synology DSM compatible)
+services:
+  fileflow-puller:
+    image: ghcr.io/dotedu/ftp-tool:latest
+    container_name: fileflow-puller
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      TZ: "Asia/Shanghai"
+      # Synology user UID/GID (check with `id your_user` over SSH; commonly 1026:100)
+      PUID: "1026"
+      PGID: "100"
+      LOG_LEVEL: "info"
+      AUTH_ENABLED: "true"
+      AUTH_USERNAME: "admin"
+      AUTH_PASSWORD: "change_me_please"
+      # Optional static API token:
+      # AUTH_API_TOKEN: "replace_with_long_random_token"
+      # Optional session signing secret:
+      # AUTH_SECRET_KEY: "replace_with_long_random_secret"
+      # Optional credential encryption master key (env only, never persisted):
+      # FILEFLOW_MASTER_KEY: "replace_with_44_char_fernet_key_or_long_passphrase"
+    volumes:
+      # 1. SQLite database, TOFU host keys, notifier/cooldown state
+      - ./data:/data
+      # 2. Download target root (Synology paths with Chinese characters and spaces are supported)
+      - "/volume2/智能公共资源/快思聪/固件:/download"
+      # 3. Persistent rolling logs
+      - ./logs:/var/log/fileflow

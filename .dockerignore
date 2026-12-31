@@ -1,0 +1,15 @@
+.venv
+.git
+__pycache__
+*.py[cod]
+.pytest_cache
+frontend/node_modules
+frontend/dist
+tests
+runtime
+data
+logs
+download
+*.part
+*.part.meta
+.env
