@@ -440,6 +440,169 @@ def _click_text(cdp: CDP, text: str, *, scope: str = "document") -> None:
         raise AssertionError(f"button not found: {text}")
 
 
+def _click_text_focused(cdp: CDP, text: str) -> None:
+    expr = f"""
+(() => {{
+  const els = [...document.querySelectorAll('button,a')];
+  const el = els.find((e) => {{
+    const r = e.getBoundingClientRect();
+    const s = getComputedStyle(e);
+    if (r.width <= 0 || r.height <= 0 || s.display === 'none' || s.visibility === 'hidden') return false;
+    return e.textContent.replace(/\\s+/g, ' ').trim() === {json.dumps(text)} || e.getAttribute('aria-label') === {json.dumps(text)};
+  }});
+  if (!el) return false;
+  window.__focusOpener = el;
+  el.focus();
+  el.click();
+  return true;
+}})()
+"""
+    if not cdp.eval(expr):
+        raise AssertionError(f"button not found: {text}")
+
+
+def _send_key(cdp: CDP, key: str, code: str, vk: int, modifiers: int = 0) -> None:
+    params = {
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+        "nativeVirtualKeyCode": vk,
+        "modifiers": modifiers,
+    }
+    cdp.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", **params})
+    cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", **params})
+
+
+def _type_with_focus_probe(
+    cdp: CDP, selector: str, text: str, context: str, failures: list[str]
+) -> None:
+    ready = cdp.eval(f"""(() => {{
+      const el = document.querySelector({json.dumps(selector)});
+      if (!el) return false;
+      el.focus();
+      if (typeof el.setSelectionRange === 'function') {{
+        try {{ el.setSelectionRange(el.value.length, el.value.length); }} catch (err) {{}}
+      }}
+      window.__focusProbe = el;
+      return document.activeElement === el;
+    }})()""")
+    if not ready:
+        failures.append(f"[{context}] unable to focus input {selector}")
+        return
+    initial = str(cdp.eval("window.__focusProbe.value") or "")
+    for index, ch in enumerate(text):
+        cdp.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": ch, "text": ch, "unmodifiedText": ch})
+        cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": ch})
+        time.sleep(0.03)
+        state = cdp.eval("""(() => {
+          const el = window.__focusProbe;
+          const active = document.activeElement;
+          return {
+            same: !!el && active === el && el.isConnected,
+            activeTag: active ? active.tagName : null,
+            activeLabel: active ? (active.id || active.getAttribute('aria-label') || String(active.className).slice(0, 40)) : null,
+            value: el ? el.value : null,
+          };
+        })()""")
+        if not state["same"]:
+            failures.append(
+                f"[{context}] focus lost after keystroke {index + 1} on {selector}: "
+                f"activeElement={state['activeTag']}#{state['activeLabel']} value={state['value']!r}"
+            )
+            return
+    time.sleep(0.05)
+    final_value = str(cdp.eval("window.__focusProbe && window.__focusProbe.value") or "")
+    expected = initial + text
+    if final_value != expected:
+        failures.append(
+            f"[{context}] value mismatch on {selector}: expected={expected!r} actual={final_value!r}"
+        )
+
+
+def _assert_focus_trap_and_escape(cdp: CDP, context: str, failures: list[str]) -> None:
+    info = cdp.eval("""(() => {
+      const dialog = document.querySelector('[role="dialog"]');
+      if (!dialog) return { error: 'dialog missing' };
+      const sel = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      const items = [...dialog.querySelectorAll(sel)].filter((el) => el.offsetParent !== null);
+      if (items.length < 2) return { error: 'too few focusable items: ' + items.length };
+      window.__trapFirst = items[0];
+      window.__trapLast = items[items.length - 1];
+      window.__trapLast.focus();
+      return { ok: document.activeElement === window.__trapLast, count: items.length };
+    })()""")
+    if not info.get("ok"):
+        failures.append(f"[{context}] focus trap setup failed: {info}")
+        return
+    _send_key(cdp, "Tab", "Tab", 9)
+    time.sleep(0.05)
+    if not cdp.eval("document.activeElement === window.__trapFirst"):
+        failures.append(f"[{context}] Tab did not wrap from last to first focusable")
+    _send_key(cdp, "Tab", "Tab", 9, modifiers=8)
+    time.sleep(0.05)
+    if not cdp.eval("document.activeElement === window.__trapLast"):
+        failures.append(f"[{context}] Shift+Tab did not wrap from first to last focusable")
+    _send_key(cdp, "Escape", "Escape", 27)
+    deadline = time.time() + 5
+    while time.time() < deadline and cdp.eval("!!document.querySelector('[role=\"dialog\"]')"):
+        time.sleep(0.05)
+    if cdp.eval("!!document.querySelector('[role=\"dialog\"]')"):
+        failures.append(f"[{context}] Escape did not close dialog")
+        return
+    if not cdp.eval("document.activeElement === window.__focusOpener"):
+        failures.append(f"[{context}] focus was not restored to opener after dialog close")
+
+
+def _launch_edge_cdp(profile_dir: Path):
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    edge = subprocess.Popen(
+        [
+            _edge_path(),
+            "--headless=new",
+            "--remote-debugging-port=0",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--noerrdialogs",
+            "--do-not-de-elevate",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--hide-scrollbars",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    port_file = profile_dir / "DevToolsActivePort"
+    deadline = time.time() + 20
+    while time.time() < deadline and not port_file.exists():
+        time.sleep(0.05)
+    if not port_file.exists():
+        raise AssertionError("Edge did not expose DevToolsActivePort")
+    devtools_port = int(port_file.read_text(encoding="utf-8").splitlines()[0].strip())
+    deadline = time.time() + 10
+    ws_url = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{devtools_port}/json/list", timeout=2) as resp:
+                targets = json.loads(resp.read().decode("utf-8"))
+            pages = [t for t in targets if t.get("type") == "page"]
+            if pages:
+                ws_url = pages[0]["webSocketDebuggerUrl"]
+                break
+        except Exception:
+            time.sleep(0.1)
+    if not ws_url:
+        raise AssertionError("No page target in Edge CDP")
+    ws = ws_connect(ws_url, origin=None, proxy=None, max_size=None, open_timeout=15, legacy=True)
+    cdp = CDP(ws)
+    cdp.send("Page.enable")
+    cdp.send("Runtime.enable")
+    cdp.send("Network.enable")
+    cdp.send("Log.enable")
+    return edge, ws, cdp
+
+
 def _audit(cdp: CDP) -> dict:
     return cdp.eval(AUDIT_JS)
 
@@ -626,3 +789,157 @@ def test_ui_v162_four_viewports_two_themes_browser_gate(tmp_path: Path) -> None:
             pass
 
     assert not failures, "UI browser gate failures:\n" + "\n".join(failures[:40])
+
+
+def test_ui_v162_text_input_focus_retention(tmp_path: Path) -> None:
+    dist_index = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "index.html"
+    assert dist_index.exists(), "frontend/dist not built; run pnpm build before pytest"
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        download_dir=tmp_path / "download",
+        log_dir=tmp_path / "logs",
+        db_path=tmp_path / "data" / "fileflow.db",
+        log_file=tmp_path / "logs" / "agent.log",
+        auth_enabled=False,
+    )
+    settings.ensure_directories()
+    app = create_app(settings)
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and not server.started:
+        time.sleep(0.05)
+    assert server.started, "uvicorn test server failed to start"
+    _seed_app_data(app, settings)
+    base_url = f"http://127.0.0.1:{port}/"
+
+    profile_dir = tmp_path / "edge-profile-focus"
+    edge = None
+    ws = None
+    failures: list[str] = []
+    try:
+        edge, ws, cdp = _launch_edge_cdp(profile_dir)
+        cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+        )
+        cdp.clear_events()
+        cdp.send("Page.navigate", {"url": f"{base_url}?case=focus-retention"})
+        _wait_until(
+            cdp,
+            "document.readyState === 'complete' && !!document.querySelector('h1') && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+
+        # 任务抽屉
+        _click_text(cdp, "同步任务")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '同步任务' && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        _click_text_focused(cdp, "新建任务")
+        _wait_until(cdp, "!!document.querySelector('[role=\"dialog\"]')")
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#job-name", "focusjob", "任务抽屉/任务名称", failures)
+        _type_with_focus_probe(cdp, "#job-root", "focusroot", "任务抽屉/目标目录", failures)
+        _type_with_focus_probe(cdp, "#job-schedule", "focuscron", "任务抽屉/Cron表达式", failures)
+        _type_with_focus_probe(cdp, 'input[id^="rule-name-"]', "focusrule", "任务抽屉/规则名称", failures)
+        _assert_focus_trap_and_escape(cdp, "任务抽屉/Tab与Esc", failures)
+
+        # 连接抽屉
+        _click_text(cdp, "连接配置")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '连接配置' && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        _click_text_focused(cdp, "新建连接")
+        _wait_until(cdp, "!!document.querySelector('[role=\"dialog\"]')")
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#conn-name", "focusconn", "连接抽屉/名称", failures)
+        _type_with_focus_probe(cdp, "#conn-host", "focushost", "连接抽屉/主机", failures)
+        _type_with_focus_probe(cdp, "#conn-user", "focususer", "连接抽屉/用户名", failures)
+        _assert_focus_trap_and_escape(cdp, "连接抽屉/Tab与Esc", failures)
+
+        # 设置表单：旁路由 + 存储安全
+        _click_text(cdp, "系统设置")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '系统设置' && !document.querySelector('.gs-skeleton') && document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '旁路由'",
+        )
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#proxy-host", "focusproxy", "设置/旁路由主机", failures)
+        _type_with_focus_probe(cdp, "#route-host", "focusroute", "设置/路由测试目标主机", failures)
+        _click_text(cdp, "存储安全")
+        _wait_until(
+            cdp,
+            "document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '存储安全' && !!document.querySelector('.gs-kv-grid') && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#set-minfree", "123456", "设置/存储最低水位", failures)
+        _type_with_focus_probe(cdp, "#set-retention", "654321", "设置/存储保留天数", failures)
+        _type_with_focus_probe(cdp, "#set-uid", "7654321", "设置/存储默认UID", failures)
+
+        # 通知推送抽屉
+        _click_text(cdp, "通知推送")
+        _wait_until(
+            cdp,
+            "document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '通知推送' && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        _click_text_focused(cdp, "新增渠道")
+        _wait_until(cdp, "!!document.querySelector('[role=\"dialog\"]')")
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#notif-name", "focusnotif", "通知渠道抽屉/名称", failures)
+        _type_with_focus_probe(cdp, "#notif-cooldown", "456789", "通知渠道抽屉/冷却时长", failures)
+        _assert_focus_trap_and_escape(cdp, "通知渠道抽屉/Tab与Esc", failures)
+
+        # 日志搜索框
+        _click_text(cdp, "运行日志")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '运行日志' && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#log-search", "focuslog", "日志/搜索框", failures)
+
+        # 登录页：开启认证后刷新进入登录页
+        app.state.db.set_setting("auth_enabled", "true")
+        cdp.clear_events()
+        cdp.send("Page.navigate", {"url": f"{base_url}?case=focus-login"})
+        _wait_until(cdp, "document.readyState === 'complete' && !!document.querySelector('#login-username')")
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#login-username", "focususr", "登录页/账号", failures)
+        _type_with_focus_probe(cdp, "#login-password", "focuspwd", "登录页/密码", failures)
+        _click_text(cdp, "Token 登录")
+        _wait_until(cdp, "!!document.querySelector('#login-token')")
+        time.sleep(0.12)
+        _type_with_focus_probe(cdp, "#login-token", "focustok", "登录页/Token", failures)
+
+        cdp.drain()
+        for err in cdp.errors():
+            failures.append(f"[焦点测试/console] {err}")
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
+        if edge is not None:
+            try:
+                edge.terminate()
+                edge.wait(timeout=5)
+            except Exception:
+                try:
+                    edge.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(profile_dir, ignore_errors=True)
+        try:
+            server.should_exit = True
+            thread.join(timeout=8)
+        except Exception:
+            pass
+
+    assert not failures, "Text input focus retention failures:\n" + "\n".join(failures[:40])
