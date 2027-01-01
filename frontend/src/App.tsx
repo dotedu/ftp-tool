@@ -98,8 +98,6 @@ export const App: React.FC = () => {
       .catch((err) => notify(err instanceof Error ? err.message : '能力加载失败', 'error'));
   }, [authenticated, notify]);
 
-  const current = NAV_ITEMS.find((item) => item.key === activeTab) || NAV_ITEMS[0];
-
   if (!authChecked) {
     return (
       <div className="gs-shell">
@@ -165,7 +163,7 @@ export const App: React.FC = () => {
 
       <div className="gs-main">
         <header className="gs-topbar">
-          <span className="gs-topbar-title">{current.label}</span>
+          <span className="gs-topbar-title">FileFlow</span>
           <div className="gs-topbar-actions">
             <button
               type="button"

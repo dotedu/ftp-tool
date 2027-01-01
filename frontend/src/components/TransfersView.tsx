@@ -194,6 +194,9 @@ export const TransfersView: React.FC<Props> = ({ notify }) => {
                       <span className="cell-sub gs-mono">
                         {formatBytes(item.downloaded_bytes)} / {formatBytes(item.total_bytes)} ·{' '}
                         {percent.toFixed(1)}%
+                        <span className="transfers-progress-extra">
+                          {' '}· {formatSpeed(item.speed_bps)} · {formatEta(item.eta_seconds)}
+                        </span>
                       </span>
                     </span>
                   </td>

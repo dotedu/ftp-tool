@@ -139,10 +139,199 @@ AUDIT_JS = r"""
         if (parseFloat(es.borderTopWidth) > 0 || parseFloat(es.borderBottomWidth) > 0) mobileStrayHorizontalBorder += 1;
       });
     });
+  }
+
+  const stackIssues = [];
+  document.querySelectorAll('.cell--stack').forEach((stack) => {
+    if (!visible(stack)) return;
+    const kids = [...stack.children].filter(visible);
+    if (kids.length < 2) return;
+    const cs = getComputedStyle(stack);
+    const flex = cs.display === 'flex' || cs.display === 'inline-flex';
+    const gap = parseFloat(cs.flexDirection === 'column' ? cs.rowGap : cs.columnGap) || 0;
+    if (!flex || gap < 4) {
+      stackIssues.push(`${stack.className || 'cell--stack'} display=${cs.display} gap=${gap}`);
+      return;
+    }
+    for (let i = 0; i + 1 < kids.length; i++) {
+      const a = kids[i].getBoundingClientRect(), b = kids[i + 1].getBoundingClientRect();
+      let adjacent;
+      if (cs.flexDirection === 'column') {
+        adjacent = b.top - a.bottom;
+      } else if (Math.abs(b.top - a.top) > Math.max(a.height, b.height) * 0.5) {
+        adjacent = b.top - a.bottom;
+      } else {
+        adjacent = b.left - a.right;
+      }
+      if (adjacent < 2) {
+        stackIssues.push(`stuck ${kids[i].className || 'child'}|${kids[i + 1].className || 'child'} gap=${adjacent.toFixed(1)}`);
+      }
+    }
+  });
+
+  const messageAlignIssues = [];
+  document.querySelectorAll('td.logs-message, td[data-label="消息"]').forEach((td) => {
+    if (!visible(td)) return;
+    const value = td.querySelector('.cell-value') || td;
+    const ta = getComputedStyle(value).textAlign;
+    if (ta !== 'left' && ta !== 'start') messageAlignIssues.push(`message text-align=${ta}`);
+  });
+
+  const iconIssues = [];
+  document.querySelectorAll('button').forEach((btn) => {
+    if (!visible(btn)) return;
+    const text = btn.textContent.replace(/\s+/g, ' ').trim();
+    const svg = btn.querySelector('svg');
+    const cls = svg ? String(svg.getAttribute('class') || '') : '';
+    if (text === '停用' && (cls.includes('lucide-pause') || !(cls.includes('lucide-ban') || cls.includes('lucide-power')))) {
+      iconIssues.push(`停用 icon=${cls}`);
+    }
+    if (text === '启用' && !(cls.includes('lucide-power') || cls.includes('lucide-play'))) {
+      iconIssues.push(`启用 icon=${cls}`);
+    }
+    if ((text === '暂停' || text === '继续') && !cls.includes(text === '暂停' ? 'lucide-pause' : 'lucide-play')) {
+      iconIssues.push(`${text} icon=${cls}`);
+    }
+  });
+
+  const actionRowIssues = [];
+  document.querySelectorAll('.cell-actions-inner').forEach((row) => {
+    if (!visible(row)) return;
+    const buttons = [...row.querySelectorAll('button')].filter(visible);
+    if (buttons.length < 2) return;
+    const heights = buttons.map((b) => b.getBoundingClientRect().height);
+    if (Math.max(...heights) - Math.min(...heights) > 1.5) {
+      actionRowIssues.push(`button heights differ ${heights.map((h) => h.toFixed(1)).join('/')}`);
+    }
+    const cs = getComputedStyle(row);
+    if (vw <= 767 && parseFloat(cs.columnGap) < 6) actionRowIssues.push(`mobile action gap=${cs.columnGap}`);
+    if (vw >= 1400) {
+      const tops = buttons.map((b) => Math.round(b.getBoundingClientRect().top));
+      if (Math.max(...tops) - Math.min(...tops) > 1) actionRowIssues.push('desktop action buttons wrapped');
+    }
+  });
+
+  let kpiGridIssues = [];
+  document.querySelectorAll('.gs-kpi-grid').forEach((g) => {
+    if (!visible(g)) return;
+    const cells = [...g.querySelectorAll('.gs-kpi-cell')].filter(visible);
+    if (cells.length !== 4) return;
+    const cols = getComputedStyle(g).gridTemplateColumns.split(' ').filter(Boolean).length;
+    const tops = cells.map((c) => Math.round(c.getBoundingClientRect().top));
+    const widths = cells.map((c) => Math.round(c.getBoundingClientRect().width));
+    if (vw <= 767) {
+      if (cols !== 2) kpiGridIssues.push(`mobile KPI cols=${cols}`);
+      if (Math.abs(tops[0] - tops[1]) > 1 || Math.abs(tops[2] - tops[3]) > 1 || tops[2] <= tops[0]) {
+        kpiGridIssues.push(`mobile KPI rows not 2x2 tops=${tops.join(',')}`);
+      }
+    }
+    if (vw >= 1024) {
+      if (Math.max(...tops) - Math.min(...tops) > 1) kpiGridIssues.push(`desktop KPI wrapped tops=${tops.join(',')}`);
+      if (Math.max(...widths) - Math.min(...widths) > 2) kpiGridIssues.push(`desktop KPI widths uneven ${widths.join(',')}`);
+    }
+  });
+
+  const mobileCardStyleIssues = [];
+  const logsCardIssues = [];
+  const downloadCardIssues = [];
+  if (vw <= 767) {
+    document.querySelectorAll('table.table--cards').forEach((tbl) => {
+      if (!visible(tbl)) return;
+      const tbody = tbl.querySelector('tbody');
+      if (!tbody || !visible(tbody)) return;
+      const csBody = getComputedStyle(tbody);
+      if (csBody.display === 'flex' && parseFloat(csBody.rowGap) !== 10) {
+        mobileCardStyleIssues.push(`tbody row-gap=${csBody.rowGap}`);
+      }
+      [...tbody.children].forEach((tr) => {
+        if (!visible(tr)) return;
+        const cs = getComputedStyle(tr);
+        if (cs.paddingTop !== '12px' || cs.paddingBottom !== '12px' || cs.paddingLeft !== '14px' || cs.paddingRight !== '14px') {
+          mobileCardStyleIssues.push(`tr padding=${cs.paddingTop} ${cs.paddingRight} ${cs.paddingBottom} ${cs.paddingLeft}`);
+        }
+      });
+    });
+
+    document.querySelectorAll('table.table--downloads tbody tr').forEach((tr) => {
+      if (!visible(tr)) return;
+      tr.querySelectorAll('td').forEach((td) => {
+        const before = getComputedStyle(td, '::before').content;
+        if (before && before !== 'none' && before !== 'normal') {
+          downloadCardIssues.push(`td label visible: ${td.getAttribute('data-label')}`);
+          return;
+        }
+      });
+      const rate = tr.querySelector('td[data-label="速率"]');
+      const eta = tr.querySelector('td[data-label="ETA"]');
+      if ((rate && visible(rate)) || (eta && visible(eta))) downloadCardIssues.push('rate/eta columns still visible');
+      const extra = tr.querySelector('.transfers-progress-extra');
+      if (!extra || !visible(extra)) downloadCardIssues.push('progress extra summary hidden');
+      const actions = tr.querySelector('td.cell-actions');
+      const progressTd = tr.querySelector('td[data-label="进度"]');
+      const buttons = actions ? [...actions.querySelectorAll('button')].filter(visible) : [];
+      if (!actions || buttons.length < 2) {
+        downloadCardIssues.push('download card actions missing');
+        return;
+      }
+      if (progressTd && actions.getBoundingClientRect().top < progressTd.getBoundingClientRect().bottom - 1) {
+        downloadCardIssues.push('actions not on their own row');
+      }
+      const trRect = tr.getBoundingClientRect();
+      const padRight = parseFloat(getComputedStyle(tr).paddingRight) || 0;
+      const rightEdge = trRect.right - padRight;
+      const lastBtn = buttons[buttons.length - 1].getBoundingClientRect();
+      if (Math.abs(rightEdge - lastBtn.right) > 2) {
+        downloadCardIssues.push(`actions not right aligned delta=${(rightEdge - lastBtn.right).toFixed(1)}`);
+      }
+      const heights = buttons.map((b) => b.getBoundingClientRect().height);
+      if (Math.max(...heights) - Math.min(...heights) > 1.5) downloadCardIssues.push('download action heights differ');
+    });
+
+    document.querySelectorAll('table.table--logs tbody tr').forEach((tr) => {
+      if (!visible(tr)) return;
+      const msg = tr.querySelector('td.logs-message');
+      if (!msg || !visible(msg)) {
+        logsCardIssues.push('logs message cell missing');
+        return;
+      }
+      const trRect = tr.getBoundingClientRect();
+      const cs = getComputedStyle(tr);
+      const contentWidth = trRect.width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      const msgRect = msg.getBoundingClientRect();
+      if (msgRect.width < contentWidth - 4) {
+        logsCardIssues.push(`message not full width ${msgRect.width.toFixed(0)}/${contentWidth.toFixed(0)}`);
+      }
+      if (Math.abs(msgRect.left - (trRect.left + parseFloat(cs.paddingLeft))) > 2) {
+        logsCardIssues.push('message not left aligned');
+      }
+      const timeTd = tr.querySelector('td[data-label="时间"]');
+      const levelTd = tr.querySelector('td[data-label="级别"]');
+      if (timeTd && levelTd && visible(timeTd) && visible(levelTd)) {
+        const a = timeTd.getBoundingClientRect(), b = levelTd.getBoundingClientRect();
+        if (Math.abs((a.top + a.height / 2) - (b.top + b.height / 2)) > 2) logsCardIssues.push('time/level not merged on top row');
+      }
+      tr.querySelectorAll('.log-meta--empty').forEach((td) => {
+        if (visible(td)) logsCardIssues.push('empty log meta still visible');
+      });
+    });
+
+    const filter = [...document.querySelectorAll('.transfers-filter')].filter(visible)[0];
+    const tabs = [...document.querySelectorAll('.transfers-toolbar .gs-tabs')].filter(visible)[0];
+    if (filter && tabs) {
+      const gap = filter.getBoundingClientRect().top - tabs.getBoundingClientRect().bottom;
+      if (gap < 8) downloadCardIssues.push(`filter gap=${gap.toFixed(1)}`);
+      if (Math.abs(filter.getBoundingClientRect().width - tabs.getBoundingClientRect().width) > 2) {
+        downloadCardIssues.push('filter not full width');
+      }
+    }
+  }
+
+  if (vw <= 767) {
     document.querySelectorAll('table.table--cards tbody tr').forEach((tr) => {
       if (!visible(tr)) return;
       const actionTd = tr.querySelector('td.cell-actions');
       if (!actionTd || !visible(actionTd)) return;
+      if (tr.closest('.table--downloads')) return;
       const btn = actionTd.querySelector('.cell-actions-inner button');
       if (!btn) return;
       const valueTds = [...tr.querySelectorAll('td')].filter((td) => !td.classList.contains('cell-actions') && visible(td));
@@ -171,6 +360,14 @@ AUDIT_JS = r"""
     kpiEmptyGraySlot,
     mobileStrayHorizontalBorder,
     mobileActionBtnShift,
+    stackIssues,
+    messageAlignIssues,
+    iconIssues,
+    actionRowIssues,
+    kpiGridIssues,
+    mobileCardStyleIssues,
+    logsCardIssues,
+    downloadCardIssues,
     h1Visible,
     headers,
     scrollWidth: Math.max(doc.scrollWidth, body.scrollWidth),
@@ -404,6 +601,14 @@ def _seed_app_data(app, settings: Settings) -> None:
                 "message": msg,
             }
         )
+    db.append_log_entry(
+        {
+            "timestamp": now,
+            "level": "DEBUG",
+            "logger": "fileflow.engine",
+            "message": "SSH keepalive ping",
+        }
+    )
 
 
 def _wait_until(cdp: CDP, expression: str, timeout: float = 10.0) -> None:
@@ -660,6 +865,18 @@ def _assert_audit(metrics: dict, context: str, failures: list[str], *, expect_di
         failures.append(f"{loc} mobileStrayHorizontalBorder={metrics.get('mobileStrayHorizontalBorder')}")
     if float(metrics.get("mobileActionBtnShift", 0)) >= 4:
         failures.append(f"{loc} mobileActionBtnShift={metrics.get('mobileActionBtnShift')}")
+    for key, label in (
+        ("stackIssues", "stacked text without gap"),
+        ("messageAlignIssues", "message text not left aligned"),
+        ("iconIssues", "ambiguous action icon"),
+        ("actionRowIssues", "action button row issues"),
+        ("kpiGridIssues", "KPI grid layout issues"),
+        ("mobileCardStyleIssues", "mobile card padding/gap issues"),
+        ("logsCardIssues", "mobile log card issues"),
+        ("downloadCardIssues", "mobile download card / filter issues"),
+    ):
+        if metrics.get(key):
+            failures.append(f"{loc} {label}: {metrics[key]}")
     if int(metrics.get("h1Visible", 0)) > 1:
         failures.append(f"{loc} visible h1 count {metrics.get('h1Visible')} > 1")
     if int(metrics.get("headers", 0)) > 1:
@@ -1155,6 +1372,24 @@ def test_ui_v162_transfers_and_path_preview_browser(tmp_path: Path) -> None:
     _seed_app_data(app, settings)
 
     job = app.state.db.list_jobs(settings.download_dir)[0]
+    second_job = app.state.db.create_job(
+        JobPayload(
+            name="快思聪-软件",
+            enabled=True,
+            schedule="0 * * * *",
+            connection_ref=job.connection_ref,
+            execution=JobExecutionConfig(mode="serial", retry_count=2, retry_delay_seconds=3.0, timeout_seconds=60),
+            directory_rules=[
+                DirectoryRulePayload(
+                    name="软件包",
+                    remote_path="/software",
+                    target_subdir="software",
+                    recursive=False,
+                )
+            ],
+        ),
+        settings.download_dir,
+    )
     rule = job.directory_rules[0]
     now = datetime.now(timezone.utc).isoformat()
     with app.state.db.write_tx() as conn:

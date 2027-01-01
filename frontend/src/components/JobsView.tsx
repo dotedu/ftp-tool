@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Plus, RefreshCw, Play, Square, Pause, Pencil, Trash2, ChevronDown, ChevronUp,
-  Copy, ArrowUp, ArrowDown, ListChecks, Eye, RotateCcw,
+  Copy, ArrowUp, ArrowDown, ListChecks, Eye, RotateCcw, Ban, Power,
 } from 'lucide-react';
 import { api, formatDateTime, localDatetimeInputToUtcIso, utcIsoToLocalDatetimeInput } from '../api';
 import type {
@@ -668,19 +668,19 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                         <td data-label="任务名称">
                           <span className="cell-main">{job.name}</span>
                         </td>
-                        <td data-label="关联连接">
+                        <td data-label="连接" className="job-meta">
                           <span className="cell--stack">
                             <span className="cell-value">{job.connection_ref}</span>
                             <span className="cell-sub gs-mono">{job.connection_host}</span>
                           </span>
                         </td>
-                        <td data-label="Cron">
+                        <td data-label="Cron" className="job-meta">
                           <span className="gs-mono">{job.schedule}</span>
                         </td>
-                        <td data-label="下次触发">
+                        <td data-label="下次触发" className="job-meta">
                           <span className="gs-mono">{formatDateTime(job.next_run_at)}</span>
                         </td>
-                        <td data-label="规则">
+                        <td data-label="规则" className="job-meta">
                           <span className="gs-mono">{job.directory_rules.length}</span>
                         </td>
                         <td data-label="状态">
@@ -689,77 +689,81 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                           </GsStatusChip>
                         </td>
                         <td data-label="操作" className="cell-actions">
-                          <span className="cell-actions-inner">
-                            {job.is_running ? (
-                              <>
+                          <span className="cell-actions-inner job-actions">
+                            <span className="job-action-group">
+                              {job.is_running ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="gs-btn gs-btn-danger-soft gs-btn-compact"
+                                    onClick={() => setConfirmCancel(job)}
+                                  >
+                                    <Square size={14} aria-hidden="true" />
+                                    停止运行
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="gs-btn gs-btn-subtle gs-btn-compact"
+                                    onClick={() => pauseJob(job)}
+                                    disabled={busyId === job.id}
+                                  >
+                                    <Pause size={14} aria-hidden="true" />
+                                    暂停
+                                  </button>
+                                </>
+                              ) : job.last_status === 'paused' ? (
                                 <button
                                   type="button"
-                                  className="gs-btn gs-btn-danger-soft gs-btn-compact"
-                                  onClick={() => setConfirmCancel(job)}
+                                  className="gs-btn gs-btn-secondary gs-btn-compact"
+                                  onClick={() => resumeJob(job)}
+                                  disabled={busyId === job.id}
                                 >
-                                  <Square size={14} aria-hidden="true" />
-                                  停止运行
+                                  <Play size={14} aria-hidden="true" />
+                                  继续
                                 </button>
+                              ) : (
                                 <button
                                   type="button"
                                   className="gs-btn gs-btn-subtle gs-btn-compact"
-                                  onClick={() => pauseJob(job)}
+                                  onClick={() => runJob(job)}
                                   disabled={busyId === job.id}
                                 >
-                                  <Pause size={14} aria-hidden="true" />
-                                  暂停
+                                  <Play size={14} aria-hidden="true" />
+                                  立即运行
                                 </button>
-                              </>
-                            ) : job.last_status === 'paused' ? (
-                              <button
-                                type="button"
-                                className="gs-btn gs-btn-secondary gs-btn-compact"
-                                onClick={() => resumeJob(job)}
-                                disabled={busyId === job.id}
-                              >
-                                <Play size={14} aria-hidden="true" />
-                                继续
-                              </button>
-                            ) : (
+                              )}
                               <button
                                 type="button"
                                 className="gs-btn gs-btn-subtle gs-btn-compact"
-                                onClick={() => runJob(job)}
+                                onClick={() => toggleJob(job)}
                                 disabled={busyId === job.id}
                               >
-                                <Play size={14} aria-hidden="true" />
-                                立即运行
+                                {job.enabled ? <Ban size={14} aria-hidden="true" /> : <Power size={14} aria-hidden="true" />}
+                                {job.enabled ? '停用' : '启用'}
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              className="gs-btn gs-btn-subtle gs-btn-compact"
-                              onClick={() => toggleJob(job)}
-                              disabled={busyId === job.id}
-                            >
-                              {job.enabled ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
-                              {job.enabled ? '停用' : '启用'}
-                            </button>
-                            <button
-                              type="button"
-                              className="gs-btn gs-btn-subtle gs-btn-compact"
-                              onClick={() => setExpandedJobId(expanded ? null : job.id)}
-                            >
-                              {expanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
-                              规则
-                            </button>
-                            <button type="button" className="gs-btn gs-btn-subtle gs-btn-compact" onClick={() => openEdit(job)}>
-                              <Pencil size={14} aria-hidden="true" />
-                              编辑
-                            </button>
-                            <button
-                              type="button"
-                              className="gs-btn gs-btn-danger-soft gs-btn-compact"
-                              onClick={() => setConfirmDelete(job)}
-                            >
-                              <Trash2 size={14} aria-hidden="true" />
-                              删除
-                            </button>
+                            </span>
+                            <span className="job-action-group">
+                              <button
+                                type="button"
+                                className="gs-btn gs-btn-subtle gs-btn-compact"
+                                onClick={() => setExpandedJobId(expanded ? null : job.id)}
+                              >
+                                {expanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+                                规则
+                              </button>
+                              <button type="button" className="gs-btn gs-btn-subtle gs-btn-compact" onClick={() => openEdit(job)}>
+                                <Pencil size={14} aria-hidden="true" />
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="gs-btn gs-btn-danger-soft gs-btn-compact"
+                                onClick={() => setConfirmDelete(job)}
+                              >
+                                <Trash2 size={14} aria-hidden="true" />
+                                删除
+                              </button>
+                            </span>
                           </span>
                         </td>
                       </tr>

@@ -108,7 +108,7 @@ export const LogsView: React.FC<Props> = ({ notify }) => {
       />
 
       <section className="canvas canvas--list" aria-label="日志列表">
-        <div className="canvas-toolbar">
+        <div className="canvas-toolbar logs-toolbar">
           <div className="gs-field">
             <label className="gs-label" htmlFor="log-job">任务</label>
             <select id="log-job" className="gs-select" value={jobId} onChange={(e) => setJobId(e.target.value)}>
@@ -158,8 +158,8 @@ export const LogsView: React.FC<Props> = ({ notify }) => {
               <GsToggleSwitch checked={streaming} onChange={setStreaming} label="实时流" />
             </div>
           </div>
-          <button type="button" className="gs-btn gs-btn-secondary gs-btn-compact" onClick={load} disabled={loading}>
-            <RefreshCw size={14} aria-hidden="true" />
+          <button type="button" className="gs-btn gs-btn-secondary" onClick={load} disabled={loading}>
+            <RefreshCw size={16} aria-hidden="true" />
             查询
           </button>
         </div>
@@ -198,7 +198,7 @@ export const LogsView: React.FC<Props> = ({ notify }) => {
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="gs-table table--cards">
+            <table className="gs-table table--cards table--logs">
               <thead>
                 <tr>
                   <th>时间</th>
@@ -217,13 +217,13 @@ export const LogsView: React.FC<Props> = ({ notify }) => {
                     <td data-label="级别">
                       <GsStatusChip tone={LEVEL_TONE[entry.level] || 'neutral'}>{entry.level === 'WARNING' ? 'WARN' : entry.level}</GsStatusChip>
                     </td>
-                    <td data-label="任务">
+                    <td data-label="任务" className={entry.job_name ? 'log-meta' : 'log-meta log-meta--empty'}>
                       <span>{entry.job_name || '—'}</span>
                     </td>
-                    <td data-label="规则">
+                    <td data-label="规则" className={entry.rule_name ? 'log-meta' : 'log-meta log-meta--empty'}>
                       <span>{entry.rule_name || '—'}</span>
                     </td>
-                    <td data-label="消息">
+                    <td data-label="消息" className="logs-message">
                       <span className="cell--stack">
                         <span className="cell-value">{entry.message}</span>
                       </span>
