@@ -9,6 +9,7 @@ import {
   Moon,
   Sun,
   Activity,
+  ArrowDownToLine,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { api } from './api';
@@ -19,8 +20,9 @@ import { JobsView } from './components/JobsView';
 import { ConnectionsView } from './components/ConnectionsView';
 import { LogsView } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
+import { TransfersView } from './components/TransfersView';
 
-type TabKey = 'dashboard' | 'jobs' | 'connections' | 'logs' | 'settings';
+type TabKey = 'dashboard' | 'transfers' | 'jobs' | 'connections' | 'logs' | 'settings';
 
 interface NavItem {
   key: TabKey;
@@ -30,6 +32,7 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { key: 'dashboard', label: '概览', icon: LayoutDashboard },
+  { key: 'transfers', label: '下载列表', icon: ArrowDownToLine },
   { key: 'jobs', label: '同步任务', icon: FolderSync },
   { key: 'connections', label: '连接配置', icon: Server },
   { key: 'logs', label: '运行日志', icon: ScrollText },
@@ -121,7 +124,10 @@ export const App: React.FC = () => {
         </div>
       );
     }
-    if (activeTab === 'dashboard') return <DashboardView notify={notify} />;
+    if (activeTab === 'dashboard') {
+      return <DashboardView notify={notify} onNavigateTransfers={() => setActiveTab('transfers')} />;
+    }
+    if (activeTab === 'transfers') return <TransfersView notify={notify} />;
     if (activeTab === 'jobs') return <JobsView notify={notify} capabilities={capabilities} />;
     if (activeTab === 'connections') return <ConnectionsView notify={notify} capabilities={capabilities} />;
     if (activeTab === 'logs') return <LogsView notify={notify} />;

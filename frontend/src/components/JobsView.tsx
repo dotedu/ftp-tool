@@ -45,6 +45,7 @@ const STATUS_LABEL: Record<string, string> = {
   partial: '部分',
   failed: '失败',
   cancelled: '已停止',
+  paused: '已暂停',
   skipped_locked: '跳过',
 };
 
@@ -55,8 +56,108 @@ const STATUS_TONE: Record<string, StatusTone> = {
   partial: 'warn',
   failed: 'danger',
   cancelled: 'neutral',
+  paused: 'warn',
   skipped_locked: 'neutral',
 };
+
+interface PathConfig {
+  downloadDir: string;
+  allowedRoots: string[];
+  isContainer: boolean;
+}
+
+const DEFAULT_PATH_CONFIG: PathConfig = {
+  downloadDir: '/download',
+  allowedRoots: ['/download'],
+  isContainer: false,
+};
+
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
+
+interface DestinationPreview {
+  path: string;
+  danger: boolean;
+}
+
+function isAbsolutePath(raw: string): boolean {
+  return raw.startsWith('/') || raw.startsWith('\\') || WINDOWS_DRIVE_RE.test(raw);
+}
+
+function normalizeAbsolutePath(raw: string): string {
+  const slashed = raw.replace(/\\/g, '/');
+  const driveMatch = slashed.match(/^[a-zA-Z]:/);
+  const prefix = driveMatch ? driveMatch[0] : '';
+  const rest = prefix ? slashed.slice(prefix.length) : slashed;
+  const leading = rest.startsWith('/');
+  const segments: string[] = [];
+  rest.split('/').forEach((seg) => {
+    if (!seg || seg === '.') return;
+    if (seg === '..') {
+      if (segments.length > 0 && segments[segments.length - 1] !== '..') segments.pop();
+      else if (!prefix) segments.push('..');
+      return;
+    }
+    segments.push(seg);
+  });
+  return `${prefix}${leading ? '/' : ''}${segments.join('/')}`;
+}
+
+function isWithinRoot(root: string, target: string): boolean {
+  const normalizedRoot = normalizeAbsolutePath(root).replace(/\/+$/, '');
+  const normalizedTarget = normalizeAbsolutePath(target).replace(/\/+$/, '');
+  return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(`${normalizedRoot}/`);
+}
+
+function normalizeRuleSubdir(raw: string): { value: string; error?: string } {
+  const text = raw.trim().replace(/\\/g, '/');
+  if (!text) return { value: '' };
+  if (text.startsWith('/') || WINDOWS_DRIVE_RE.test(text)) {
+    return { value: '', error: '本地子目录须为相对路径' };
+  }
+  const parts = text.split('/').filter((seg) => seg && seg !== '.');
+  if (parts.includes('..')) return { value: '', error: '本地子目录不能包含 ..' };
+  return { value: parts.join('/') };
+}
+
+function joinDisplayPath(root: string, subdir: string): string {
+  const sep = root.includes('\\') ? '\\' : '/';
+  const base = root.replace(/[\\/]+$/, '');
+  const segments = subdir.split('/').filter(Boolean);
+  return [base || sep, ...segments].join(sep);
+}
+
+function describeDestination(
+  targetRoot: string,
+  remotePath: string,
+  targetSubdir: string,
+  config: PathConfig
+): DestinationPreview {
+  const rawRoot = targetRoot.trim();
+  let rootDisplay = config.downloadDir;
+  if (rawRoot) {
+    const slashed = rawRoot.replace(/\\/g, '/');
+    if (isAbsolutePath(slashed)) {
+      const resolved = normalizeAbsolutePath(slashed);
+      const roots = config.allowedRoots.length > 0 ? config.allowedRoots : [config.downloadDir];
+      if (config.isContainer && !roots.some((allowed) => isWithinRoot(allowed, resolved))) {
+        return { path: `越界：${resolved} 不在允许下载根目录内`, danger: true };
+      }
+      rootDisplay = WINDOWS_DRIVE_RE.test(rawRoot) ? rawRoot.replace(/[\\/]+$/, '') : resolved;
+    } else {
+      const parts = slashed.split('/').filter((seg) => seg && seg !== '.');
+      if (parts.includes('..')) return { path: '目标根目录不能包含 ..', danger: true };
+      rootDisplay = joinDisplayPath(config.downloadDir, parts.join('/'));
+    }
+  }
+  const subdir = normalizeRuleSubdir(targetSubdir);
+  if (subdir.error) return { path: subdir.error, danger: true };
+  let effectiveSubdir = subdir.value;
+  if (!effectiveSubdir) {
+    const trimmedRemote = remotePath.trim().replace(/\/+$/, '');
+    effectiveSubdir = trimmedRemote.split('/').pop() || 'root';
+  }
+  return { path: joinDisplayPath(rootDisplay, effectiveSubdir), danger: false };
+}
 
 const EXECUTION_OPTIONS = [
   { value: 'serial', label: '串行' },
@@ -218,13 +319,27 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
   const [confirmCancel, setConfirmCancel] = useState<JobResponse | null>(null);
   const [confirmDedup, setConfirmDedup] = useState<{ job: JobResponse; ruleId: string; ruleName: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [pathConfig, setPathConfig] = useState<PathConfig>(DEFAULT_PATH_CONFIG);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [jobList, connList] = await Promise.all([api.listJobs(), api.listConnections()]);
+      const [jobList, connList, overview] = await Promise.all([
+        api.listJobs(),
+        api.listConnections(),
+        api.getOverview(),
+      ]);
       setJobs(jobList);
       setConnections(connList);
+      const downloadDir = overview.download_dir || DEFAULT_PATH_CONFIG.downloadDir;
+      setPathConfig({
+        downloadDir,
+        allowedRoots:
+          overview.allowed_download_roots && overview.allowed_download_roots.length > 0
+            ? overview.allowed_download_roots
+            : [downloadDir],
+        isContainer: Boolean(overview.is_container),
+      });
     } catch (err) {
       notify(err instanceof Error ? err.message : '任务加载失败', 'error');
     } finally {
@@ -367,10 +482,36 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
     setBusyId(job.id);
     try {
       await api.toggleJob(job.id, !job.enabled);
-      notify(job.enabled ? '任务已暂停' : '任务已启用', 'success');
+      notify(job.enabled ? '任务已停用' : '任务已启用', 'success');
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : '操作失败', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const pauseJob = async (job: JobResponse) => {
+    setBusyId(job.id);
+    try {
+      await api.pauseJob(job.id);
+      notify(`已请求暂停 ${job.name}`, 'info');
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '暂停失败', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const resumeJob = async (job: JobResponse) => {
+    setBusyId(job.id);
+    try {
+      await api.resumeJob(job.id);
+      notify(`已继续 ${job.name}`, 'success');
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '继续失败', 'error');
     } finally {
       setBusyId(null);
     }
@@ -550,13 +691,34 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                         <td data-label="操作" className="cell-actions">
                           <span className="cell-actions-inner">
                             {job.is_running ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="gs-btn gs-btn-danger-soft gs-btn-compact"
+                                  onClick={() => setConfirmCancel(job)}
+                                >
+                                  <Square size={14} aria-hidden="true" />
+                                  停止运行
+                                </button>
+                                <button
+                                  type="button"
+                                  className="gs-btn gs-btn-subtle gs-btn-compact"
+                                  onClick={() => pauseJob(job)}
+                                  disabled={busyId === job.id}
+                                >
+                                  <Pause size={14} aria-hidden="true" />
+                                  暂停
+                                </button>
+                              </>
+                            ) : job.last_status === 'paused' ? (
                               <button
                                 type="button"
-                                className="gs-btn gs-btn-danger-soft gs-btn-compact"
-                                onClick={() => setConfirmCancel(job)}
+                                className="gs-btn gs-btn-secondary gs-btn-compact"
+                                onClick={() => resumeJob(job)}
+                                disabled={busyId === job.id}
                               >
-                                <Square size={14} aria-hidden="true" />
-                                停止运行
+                                <Play size={14} aria-hidden="true" />
+                                继续
                               </button>
                             ) : (
                               <button
@@ -576,7 +738,7 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                               disabled={busyId === job.id}
                             >
                               {job.enabled ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
-                              {job.enabled ? '暂停' : '启用'}
+                              {job.enabled ? '停用' : '启用'}
                             </button>
                             <button
                               type="button"
@@ -716,15 +878,6 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                 </select>
               </div>
               <div className="gs-field">
-                <label className="gs-label" htmlFor="job-root">目标目录</label>
-                <input
-                  id="job-root"
-                  className="gs-input gs-mono"
-                  value={form.target_root}
-                  onChange={(e) => setForm({ ...form, target_root: e.target.value })}
-                />
-              </div>
-              <div className="gs-field">
                 <label className="gs-label" htmlFor="job-preset">Cron 预设</label>
                 <select
                   id="job-preset"
@@ -782,6 +935,21 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                 )}
               </div>
             )}
+            <details className="gs-advanced">
+              <summary className="gs-advanced-summary">高级设置</summary>
+              <div className="gs-advanced-body">
+                <div className="gs-field">
+                  <label className="gs-label" htmlFor="job-root">目标根目录</label>
+                  <input
+                    id="job-root"
+                    className="gs-input gs-mono"
+                    placeholder={`默认 ${pathConfig.downloadDir}`}
+                    value={form.target_root}
+                    onChange={(e) => setForm({ ...form, target_root: e.target.value })}
+                  />
+                </div>
+              </div>
+            </details>
           </div>
 
           <div className="gs-form-section">
@@ -909,9 +1077,29 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                     <input
                       id={`rule-subdir-${rule.key}`}
                       className="gs-input"
+                      placeholder="多级如 快思聪/firmware/rmc4"
                       value={rule.target_subdir}
                       onChange={(e) => updateRule(index, { target_subdir: e.target.value })}
                     />
+                    {(() => {
+                      const preview = describeDestination(
+                        form.target_root,
+                        rule.remote_path,
+                        rule.target_subdir,
+                        pathConfig
+                      );
+                      return (
+                        <div
+                          className={`gs-path-preview${preview.danger ? ' gs-path-preview--danger' : ''}`}
+                          role={preview.danger ? 'alert' : undefined}
+                        >
+                          <span className="gs-path-preview-label">实际落盘</span>
+                          <span className="gs-path-preview-value gs-mono" title={preview.path}>
+                            {preview.path}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="gs-field">
                     <span className="gs-label">规则开关</span>

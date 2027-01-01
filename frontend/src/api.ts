@@ -20,6 +20,7 @@ import type {
   RulePreviewResult,
   SystemSettings,
   SystemSettingsUpdate,
+  TransfersSnapshot,
 } from './types';
 
 const TOKEN_KEY = 'fileflow_auth_token';
@@ -83,6 +84,7 @@ export const api = {
   },
   getCapabilities: () => request<CapabilitiesResponse>('/api/capabilities'),
   getOverview: () => request<OverviewResponse>('/api/overview'),
+  getTransfers: () => request<TransfersSnapshot>('/api/transfers'),
 
   listConnections: () => request<ConnectionResponse[]>('/api/connections'),
   createConnection: (payload: ConnectionPayload) =>
@@ -178,6 +180,16 @@ export const api = {
   cancelJob: (id: string) =>
     request<{ job_id: string; run_id: string; status: string }>(
       `/api/jobs/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST' }
+    ),
+  pauseJob: (id: string) =>
+    request<{ job_id: string; job_name?: string; run_id?: string; status: string }>(
+      `/api/jobs/${encodeURIComponent(id)}/pause`,
+      { method: 'POST' }
+    ),
+  resumeJob: (id: string) =>
+    request<{ job_id?: string; job_name?: string; run_id?: string; status: string }>(
+      `/api/jobs/${encodeURIComponent(id)}/resume`,
       { method: 'POST' }
     ),
   runRuleNow: (jobId: string, ruleId: string) =>

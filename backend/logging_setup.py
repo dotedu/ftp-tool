@@ -224,6 +224,7 @@ _LEVEL_MAP = {
 }
 
 _configured_file_handler: RotatingFileHandler | None = None
+_setup_lock = threading.RLock()
 
 
 def parse_log_level(level_name: str) -> int:
@@ -241,43 +242,54 @@ def setup_logging(
     log_file.parent.mkdir(parents=True, exist_ok=True)
     level = parse_log_level(level_name)
 
-    root = logging.getLogger()
-    for h in list(root.handlers):
-        root.removeHandler(h)
-        try:
-            h.close()
-        except Exception:
-            pass
+    # Serialize reconfigure so concurrent lifespan starts can never double-add handlers
+    # (which would print every record twice) or leave stale closed handlers behind.
+    with _setup_lock:
+        root = logging.getLogger()
+        for h in list(root.handlers):
+            root.removeHandler(h)
+            try:
+                h.close()
+            except Exception:
+                pass
+        fileflow_logger = logging.getLogger("fileflow")
+        for h in list(fileflow_logger.handlers):
+            fileflow_logger.removeHandler(h)
+            try:
+                h.close()
+            except Exception:
+                pass
+        fileflow_logger.propagate = True
 
-    formatter = SecretRedactingFormatter()
+        formatter = SecretRedactingFormatter()
 
-    stdout_handler = logging.StreamHandler(sys.stdout)
-    stdout_handler.setFormatter(formatter)
+        stdout_handler = logging.StreamHandler(sys.stdout)
+        stdout_handler.setFormatter(formatter)
 
-    file_handler = RotatingFileHandler(
-        log_file,
-        maxBytes=max_bytes,
-        backupCount=backup_count,
-        encoding="utf-8",
-    )
-    file_handler.setFormatter(formatter)
-    _configured_file_handler = file_handler
+        file_handler = RotatingFileHandler(
+            log_file,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        _configured_file_handler = file_handler
 
-    broadcast_handler = BroadcastAndPersistenceHandler()
-    broadcast_handler.setFormatter(formatter)
+        broadcast_handler = BroadcastAndPersistenceHandler()
+        broadcast_handler.setFormatter(formatter)
 
-    root.setLevel(level)
-    root.addHandler(stdout_handler)
-    root.addHandler(file_handler)
-    root.addHandler(broadcast_handler)
+        root.setLevel(level)
+        root.addHandler(stdout_handler)
+        root.addHandler(file_handler)
+        root.addHandler(broadcast_handler)
 
-    # Keep paramiko transport quiet unless debug is requested, and never leak key material
-    logging.getLogger("paramiko").setLevel(
-        logging.INFO if level == logging.DEBUG else logging.WARNING
-    )
-    logging.getLogger("apscheduler").setLevel(
-        logging.INFO if level <= logging.INFO else logging.WARNING
-    )
+        # Keep paramiko transport quiet unless debug is requested, and never leak key material
+        logging.getLogger("paramiko").setLevel(
+            logging.INFO if level == logging.DEBUG else logging.WARNING
+        )
+        logging.getLogger("apscheduler").setLevel(
+            logging.INFO if level <= logging.INFO else logging.WARNING
+        )
 
 
 def set_runtime_log_level(level_name: str) -> str:

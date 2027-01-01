@@ -170,6 +170,16 @@ for (const file of files) {
   }
 
   if (isTsx) {
+    // Rule 13 sidebar navigation allows at most 6 entries, each with a lucide icon
+    if (path.basename(file) === 'App.tsx') {
+      const navBlock = text.match(/const NAV_ITEMS[^=]*=\s*\[([\s\S]*?)\];/);
+      if (navBlock) {
+        const items = [...navBlock[1].matchAll(/\{\s*key:\s*'[^']+'\s*,\s*label:\s*'[^']+'\s*,\s*icon:\s*[A-Za-z0-9_]+\s*\}/g)];
+        const rawItems = navBlock[1].match(/\{\s*key:/g) || [];
+        if (rawItems.length > 6) add(file, 1, `sidebar nav entries ${rawItems.length} > 6`);
+        if (items.length !== rawItems.length) add(file, 1, 'sidebar nav entry must declare key, label and lucide icon');
+      }
+    }
     // Rule 4 every table wrapped in .table-wrap
     for (const m of text.matchAll(/<table\b/g)) {
       const before = text.slice(Math.max(0, m.index - 240), m.index);

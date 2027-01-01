@@ -51,6 +51,9 @@ async def get_overview(
         },
         "disk_remaining_bytes": disk_remaining_bytes,
         "credential_encryption_enabled": bool(db.cipher.enabled),
+        "download_dir": str(settings.download_dir),
+        "allowed_download_roots": [str(p) for p in settings.allowed_download_roots],
+        "is_container": settings.is_container,
         "jobs": [j.model_dump() for j in jobs],
         "recent_runs": db.list_job_runs(limit=15),
     }

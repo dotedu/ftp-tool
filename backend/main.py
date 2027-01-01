@@ -19,6 +19,7 @@ from .api.network import router as network_router
 from .api.notifiers import router as notifiers_router
 from .api.overview import router as overview_router
 from .api.system import router as system_router
+from .api.transfers import router as transfers_router
 from .bootstrap import build_registries
 from .crypto import CredentialCipher
 from .db import Database
@@ -57,6 +58,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             settings.db_path,
             cipher=cipher,
             notifier_secret_fields=registries.notifiers.secret_fields_map(),
+            settings=settings,
         )
         recovered_runs, recovered_jobs = db.recover_interrupted_runs()
         if recovered_runs or recovered_jobs:
@@ -144,6 +146,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     app.include_router(jobs_router)
     app.include_router(logs_router)
     app.include_router(system_router)
+    app.include_router(transfers_router)
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:
@@ -185,4 +188,6 @@ if __name__ == "__main__":
     import uvicorn
 
     s = get_settings()
-    uvicorn.run("backend.main:app", host=s.host, port=s.port, reload=False)
+    # Pass the app object directly: importing "backend.main:app" would execute this
+    # module a second time (duplicate app/registry construction and duplicate startup).
+    uvicorn.run(app, host=s.host, port=s.port, reload=False)

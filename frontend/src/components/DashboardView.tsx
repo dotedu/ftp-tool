@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, Square, Activity } from 'lucide-react';
+import { RefreshCw, Square, Activity, ArrowDownToLine } from 'lucide-react';
 import { api, formatBytes, formatDateTime, formatEta, formatSpeed } from '../api';
 import type { ActiveRunProgress, NotifyFn, OverviewResponse } from '../types';
 import { GsConfirmDialog } from './primitives/GsConfirmDialog';
@@ -9,6 +9,7 @@ import { PageHeader } from './primitives/PageHeader';
 
 interface Props {
   notify: NotifyFn;
+  onNavigateTransfers: () => void;
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -41,7 +42,7 @@ function toneStatus(status: string): StatusTone {
   return STATUS_TONE[status] || 'neutral';
 }
 
-export const DashboardView: React.FC<Props> = ({ notify }) => {
+export const DashboardView: React.FC<Props> = ({ notify, onNavigateTransfers }) => {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [cancelTarget, setCancelTarget] = useState<ActiveRunProgress | null>(null);
@@ -95,6 +96,7 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
 
   const stats = overview.stats;
   const activeRuns = overview.active_runs || [];
+  const totalSpeedBps = activeRuns.reduce((sum, run) => sum + (Number(run.speed_bps) || 0), 0);
 
   return (
     <>
@@ -142,13 +144,30 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
         </div>
       </section>
 
-      {activeRuns.length > 0 && (
-        <section className="canvas" aria-label="活跃运行">
-          <header className="canvas-header">
-            <h2 className="gs-title-lg">活跃运行</h2>
-            <span className="gs-caption">实时进度</span>
-          </header>
-          {activeRuns.map((run) => (
+      <section className="canvas" aria-label="活跃下载">
+        <header className="canvas-header">
+          <div className="gs-inline-actions">
+            <h2 className="gs-title-lg">活跃下载</h2>
+            <span className="gs-caption gs-mono">总速率 {formatSpeed(totalSpeedBps)}</span>
+          </div>
+          <button
+            type="button"
+            className="gs-btn gs-btn-secondary gs-btn-compact"
+            onClick={onNavigateTransfers}
+          >
+            <ArrowDownToLine size={14} aria-hidden="true" />
+            查看下载列表
+          </button>
+        </header>
+        {activeRuns.length === 0 ? (
+          <div className="gs-empty">
+            <span className="gs-empty-icon" aria-hidden="true">
+              <ArrowDownToLine size={20} />
+            </span>
+            <span>暂无活跃下载</span>
+          </div>
+        ) : (
+          activeRuns.map((run) => (
             <div className="gs-active-run" key={run.job_id}>
               <div className="gs-active-run-head">
                 <div className="gs-inline-actions">
@@ -185,9 +204,9 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
                 </span>
               </div>
             </div>
-          ))}
-        </section>
-      )}
+          ))
+        )}
+      </section>
 
       <section className="canvas canvas--list" aria-label="任务状态与最近运行">
         <header className="canvas-header">

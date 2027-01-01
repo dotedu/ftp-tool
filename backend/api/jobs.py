@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from ..auth import require_auth
 from ..dialers.base import RegistryError
-from ..engine import JobAlreadyRunningError
+from ..engine import JobAlreadyRunningError, JobPausedError
 from ..filters import check_time_window
 from ..models import DirectoryRulePayload, JobPayload, JobResponse, RulePreviewResult
 from ..scheduler import validate_and_preview_cron
@@ -37,10 +37,14 @@ class AdhocRulePreviewRequest(BaseModel):
     rule: DirectoryRulePayload
 
 
-def _validate_job_semantics(payload: JobPayload, tz: ZoneInfo) -> None:
+def _validate_job_semantics(payload: JobPayload, tz: ZoneInfo, settings: Any = None) -> None:
     validate_and_preview_cron(payload.schedule, tz, count=1)
     for r in payload.directory_rules:
         check_time_window(0, r.time_filter, default_tz=tz)
+    if settings is not None:
+        settings.download_path_policy().validate_job(
+            payload.target_root, payload.directory_rules
+        )
 
 
 def _enrich_job(job: JobResponse, request: Request) -> JobResponse:
@@ -86,7 +90,7 @@ async def create_job(
     settings = request.app.state.settings
     scheduler = request.app.state.scheduler
     try:
-        _validate_job_semantics(payload, settings.tz)
+        _validate_job_semantics(payload, settings.tz, settings)
         job = db.create_job(payload, settings.download_dir)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -106,7 +110,7 @@ async def update_job(
     settings = request.app.state.settings
     scheduler = request.app.state.scheduler
     try:
-        _validate_job_semantics(payload, settings.tz)
+        _validate_job_semantics(payload, settings.tz, settings)
         job = db.update_job(job_id, payload, settings.download_dir)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -172,7 +176,9 @@ async def run_job_now(
         return engine.trigger_async_run(job_id, trigger_type="manual_job")
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except JobAlreadyRunningError as exc:
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (JobAlreadyRunningError, JobPausedError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
@@ -192,6 +198,39 @@ async def cancel_job(
     return result
 
 
+@router.post("/jobs/{job_id}/pause")
+async def pause_job(
+    job_id: str,
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    engine = request.app.state.engine
+    try:
+        result = engine.pause_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Job is not running")
+    return result
+
+
+@router.post("/jobs/{job_id}/resume")
+async def resume_job(
+    job_id: str,
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    engine = request.app.state.engine
+    try:
+        return engine.resume_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (JobAlreadyRunningError, JobPausedError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
 @router.post("/jobs/{job_id}/rules/{rule_id}/run")
 async def run_single_rule_now(
     job_id: str,
@@ -208,7 +247,9 @@ async def run_single_rule_now(
         )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except JobAlreadyRunningError as exc:
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (JobAlreadyRunningError, JobPausedError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 

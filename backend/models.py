@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .contracts import MASKED_SECRET
+from .settings import normalize_target_subdir
 
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?b?)?\s*$", re.IGNORECASE)
 _SIZE_MULTIPLIERS = {
@@ -244,10 +245,7 @@ class DirectoryRulePayload(BaseModel):
             rp = rp.rstrip("/")
         self.remote_path = rp
 
-        ts = (self.target_subdir or "").strip().replace("\\", "/").strip("/")
-        if ts in (".", "..") or "/../" in f"/{ts}/":
-            raise ValueError("target_subdir cannot contain parent path traversal '..'")
-        self.target_subdir = ts
+        self.target_subdir = normalize_target_subdir(self.target_subdir)
 
         self.exclude_dirs = [d.strip().strip("/") for d in self.exclude_dirs if d and d.strip()]
         self.include = [p.strip() for p in self.include if p and p.strip()]

@@ -404,7 +404,81 @@ export interface ActiveRunProgress {
   downloaded_bytes: number;
 }
 
+export interface TransferSummary {
+  active_files: number;
+  queued_files: number;
+  paused_jobs: number;
+  active_jobs: number;
+  total_speed_bps: number;
+}
+
+export interface DownloadingTransferItem {
+  job_id: string;
+  job_name: string;
+  rule_id: string;
+  rule_name: string;
+  filename: string;
+  remote_path: string;
+  local_path: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  speed_bps: number;
+  eta_seconds?: number | null;
+  started_at: string;
+}
+
+export interface QueuedTransferItem {
+  job_id: string;
+  job_name: string;
+  rule_id: string;
+  rule_name: string;
+  filename: string;
+  remote_path: string;
+  local_path: string;
+  total_bytes: number;
+}
+
+export interface PausedJobItem {
+  job_id: string;
+  job_name: string;
+  job_enabled: boolean;
+  last_status: string;
+  last_run_at?: string | null;
+  last_error?: string | null;
+  target_root?: string | null;
+  effective_target_root: string;
+  rules_count: number;
+}
+
+export interface RecentTransferItem {
+  job_id: string;
+  job_name: string;
+  rule_id: string;
+  rule_name: string;
+  filename: string;
+  remote_path: string;
+  local_path: string;
+  status: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  finished_at: string;
+  error?: string | null;
+}
+
+export interface TransfersSnapshot {
+  summary: TransferSummary;
+  downloading: DownloadingTransferItem[];
+  queued: QueuedTransferItem[];
+  queued_total: number;
+  paused: PausedJobItem[];
+  recent: RecentTransferItem[];
+}
+
 export interface OverviewResponse {
+  download_dir?: string;
+  allowed_download_roots?: string[];
+  is_container?: boolean;
   stats: {
     connections_count: number;
     jobs_total: number;

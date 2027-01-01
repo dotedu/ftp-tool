@@ -76,6 +76,30 @@ class AdapterRegistry(Generic[TCap, TAdapter]):
         return tuple(self._capability_of(self.get(adapter_id)).secret_fields)
 
 
+class JobLifecycleStatus(str, Enum):
+    """Single source of truth for Job / run lifecycle status values."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    SUCCESS = "success"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    PAUSED = "paused"
+
+
+JOB_STATUS_IDLE = JobLifecycleStatus.IDLE.value
+JOB_STATUS_RUNNING = JobLifecycleStatus.RUNNING.value
+JOB_STATUS_SUCCESS = JobLifecycleStatus.SUCCESS.value
+JOB_STATUS_PARTIAL = JobLifecycleStatus.PARTIAL.value
+JOB_STATUS_FAILED = JobLifecycleStatus.FAILED.value
+JOB_STATUS_CANCELLED = JobLifecycleStatus.CANCELLED.value
+JOB_STATUS_PAUSED = JobLifecycleStatus.PAUSED.value
+JOB_STATUS_CATALOG: tuple[dict[str, str], ...] = tuple(
+    {"value": status.value, "label": status.value} for status in JobLifecycleStatus
+)
+
+
 class NotificationEventType(str, Enum):
     NEW_FILES_SYNCED = "job.new_files_synced"
     JOB_FAILED = "job.failed"

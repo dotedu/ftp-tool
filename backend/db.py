@@ -11,7 +11,14 @@ import threading
 from typing import Any, Iterator
 import uuid
 
-from .contracts import MASKED_SECRET
+from .contracts import (
+    JOB_STATUS_CANCELLED,
+    JOB_STATUS_FAILED,
+    JOB_STATUS_PAUSED,
+    JOB_STATUS_RUNNING,
+    JOB_STATUS_SUCCESS,
+    MASKED_SECRET,
+)
 from .crypto import CredentialCipher, CryptoError, is_encrypted
 from .filters import RuleDedupSnapshot
 from .logging_setup import secret_registry
@@ -29,6 +36,7 @@ from .models import (
     TimeFilterConfig,
 )
 from .network_proxy import default_lan_routing_rules
+from .settings import DownloadPathPolicy, Settings
 from .transports.base import TransportCapability, TransportRegistry
 
 
@@ -204,7 +212,9 @@ class Database:
         cipher: CredentialCipher | None = None,
         transports: TransportRegistry | None = None,
         notifier_secret_fields: dict[str, tuple[str, ...]] | None = None,
+        settings: Settings | None = None,
     ) -> None:
+        self._settings = settings
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.cipher = cipher or CredentialCipher(None)
@@ -1017,6 +1027,35 @@ class Database:
             )
         return result
 
+    def _path_policy(self, default_download_dir: Path) -> DownloadPathPolicy:
+        if self._settings is not None:
+            return self._settings.download_path_policy()
+        return DownloadPathPolicy.from_download_dir(default_download_dir)
+
+    def _effective_target_root_str(
+        self, target_root: str | None, default_download_dir: Path
+    ) -> str:
+        """Resolve for display; legacy rows with illegal paths must stay readable."""
+        if target_root:
+            try:
+                return str(self._path_policy(default_download_dir).resolve_target_root(target_root))
+            except ValueError:
+                try:
+                    return str(Path(target_root).resolve())
+                except (OSError, ValueError):
+                    return target_root
+        try:
+            return str(default_download_dir)
+        except Exception:
+            return str(default_download_dir)
+
+    def _validate_job_paths(
+        self, payload: JobPayload, default_download_dir: Path
+    ) -> None:
+        self._path_policy(default_download_dir).validate_job(
+            payload.target_root, payload.directory_rules
+        )
+
     def _row_to_job_response(
         self,
         conn: sqlite3.Connection,
@@ -1027,7 +1066,7 @@ class Database:
     ) -> JobResponse:
         exec_cfg = JobExecutionConfig(**json.loads(row["execution_json"]))
         rules = self._load_rules_for_job(conn, row["id"])
-        eff_root = str(Path(row["target_root"]).resolve()) if row["target_root"] else str(default_download_dir)
+        eff_root = self._effective_target_root_str(row["target_root"], default_download_dir)
         return JobResponse(
             id=row["id"],
             name=row["name"],
@@ -1090,6 +1129,7 @@ class Database:
             return self._row_to_job_response(conn, row, default_download_dir)
 
     def create_job(self, payload: JobPayload, default_download_dir: Path) -> JobResponse:
+        self._validate_job_paths(payload, default_download_dir)
         now = utc_now_iso()
         job_id = str(uuid.uuid4())
         with self.write_tx() as conn:
@@ -1233,6 +1273,7 @@ class Database:
         existing = self.get_job(job_ref, default_download_dir)
         if not existing:
             raise KeyError(f"Job '{job_ref}' not found")
+        self._validate_job_paths(payload, default_download_dir)
         job_id = existing.id
         now = utc_now_iso()
         with self.write_tx() as conn:
@@ -1454,10 +1495,10 @@ class Database:
             jobs = conn.execute(
                 """
                 UPDATE jobs SET
-                    last_status = 'failed', last_failure_at = ?, last_error = ?
-                WHERE last_status = 'running'
+                    last_status = ?, last_failure_at = ?, last_error = ?
+                WHERE last_status = ?
                 """,
-                (now, INTERRUPTED_BY_RESTART_MESSAGE),
+                (JOB_STATUS_FAILED, now, INTERRUPTED_BY_RESTART_MESSAGE, JOB_STATUS_RUNNING),
             )
         return runs.rowcount, jobs.rowcount
 
@@ -1483,8 +1524,8 @@ class Database:
                 (run_id, job_id, job_name, rule_id, rule_name, trigger_type, now),
             )
             conn.execute(
-                "UPDATE jobs SET last_run_at = ?, last_status = 'running' WHERE id = ?",
-                (now, job_id),
+                "UPDATE jobs SET last_run_at = ?, last_status = ? WHERE id = ?",
+                (now, JOB_STATUS_RUNNING, job_id),
             )
         return run_id
 
@@ -1527,7 +1568,7 @@ class Database:
                     run_id,
                 ),
             )
-            if status == "success":
+            if status == JOB_STATUS_SUCCESS:
                 conn.execute(
                     """
                     UPDATE jobs SET
@@ -1537,7 +1578,16 @@ class Database:
                     """,
                     (status, now, downloaded_files, job_id),
                 )
-            elif status == "cancelled":
+            elif status == JOB_STATUS_PAUSED:
+                conn.execute(
+                    """
+                    UPDATE jobs SET
+                        last_status = ?, last_error = NULL, total_downloaded = total_downloaded + ?
+                    WHERE id = ?
+                    """,
+                    (status, downloaded_files, job_id),
+                )
+            elif status == JOB_STATUS_CANCELLED:
                 conn.execute(
                     """
                     UPDATE jobs SET

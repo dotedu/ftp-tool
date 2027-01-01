@@ -37,10 +37,10 @@
 | `run_on_startup` | INTEGER NOT NULL DEFAULT 0 | 是否在进程首次启动时异步触发一次；存量库通过 `PRAGMA table_info(jobs)` 检测后幂等补列，默认 0 |
 | `schedule` | TEXT NOT NULL | 5 字段标准 Cron：`minute hour day month day_of_week` |
 | `connection_id` | TEXT NOT NULL REFERENCES `connections(id)` ON DELETE RESTRICT | 引用连接 |
-| `target_root` | TEXT | 覆盖默认下载根目录；为空时使用 `settings.download_dir` |
+| `target_root` | TEXT | 覆盖默认下载根目录；为空时使用 `settings.download_dir`。相对路径解析为 `download_dir / target_root`（禁止 `..` 越界）；绝对路径在容器模式（`FILEFLOW_CONTAINER=1`）必须位于 `settings.allowed_download_roots` 内，否则保存/运行前返回 400 并提示改填相对路径或以 `/download/` 开头 |
 | `execution_json` | TEXT NOT NULL | `JobExecutionConfig` JSON |
 | `last_run_at` / `last_success_at` / `last_failure_at` | TEXT | UTC ISO8601 |
-| `last_status` | TEXT NOT NULL DEFAULT `'idle'` | `idle` / `running` / `success` / `partial` / `failed` / `cancelled` |
+| `last_status` | TEXT NOT NULL DEFAULT `'idle'` | `idle` / `running` / `success` / `partial` / `failed` / `cancelled` / `paused`（SSOT：`backend/contracts.py::JobLifecycleStatus`） |
 | `last_error` | TEXT | 最近错误摘要 |
 | `total_downloaded` | INTEGER NOT NULL DEFAULT 0 | 累计下载文件数 |
 | `created_at` / `updated_at` | TEXT NOT NULL | UTC ISO8601 |
@@ -57,7 +57,7 @@
 | `name` | TEXT NOT NULL | 规则名（同 Job 内唯一） |
 | `enabled` | INTEGER NOT NULL DEFAULT 1 | 是否启用 |
 | `remote_path` | TEXT NOT NULL | 远端目录（规范化为 `/` 开头） |
-| `target_subdir` | TEXT NOT NULL DEFAULT `''` | 本地子目录；为空时回退为 `basename(remote_path)` 或 `root`；禁止 `..` 越界 |
+| `target_subdir` | TEXT NOT NULL DEFAULT `''` | 本地相对子目录，支持多级（如 `快思聪/firmware/rmc4`）；为空时回退为 `basename(remote_path)` 或 `root`；禁止绝对路径与 `..` 越界 |
 | `recursive` | INTEGER NOT NULL DEFAULT 0 | 是否递归子目录 |
 | `exclude_dirs_json` | TEXT NOT NULL DEFAULT `'[]'` | 遍历前剪枝目录模式列表 |
 | `time_filter_json` | TEXT NOT NULL DEFAULT `'{"mode":"none"}'` | 时间过滤配置 |
@@ -148,7 +148,12 @@
    - 目标位置已存在且大小相同、SHA-256 命中 `(size, digest)` 返回 `DigestExists`。
    - 通过返回 `WillDownload`。
 
-路径安全：`resolve_safe_local_destination(target_root, effective_target_subdir, rel_file_path)` 拒绝任何 `..` 段并强制解析结果位于 `target_root` 之内，越界抛 `ValueError`。
+路径安全（单一真相源 `backend/settings.py::DownloadPathPolicy` + `normalize_target_subdir`，API / DB 保存 / 引擎运行前复用同一校验）：
+
+- `target_root` 为空 → `settings.download_dir`；相对路径 → `download_dir / target_root`（解析结果必须仍在 `download_dir` 内，禁止 `..`）。
+- `target_root` 为绝对路径且 `settings.is_container=true`（`FILEFLOW_CONTAINER=1`）→ 必须位于 `settings.allowed_download_roots`（`download_dir` 与逗号分隔环境变量 `ALLOWED_DOWNLOAD_ROOTS` 自动合并去重）之一之内，否则抛 `ValueError`（API 400），错误信息包含改填相对路径或以 `/download/` 开头的修复提示。宿主模式继续允许任意绝对路径。
+- 存量 DB 中的非法绝对路径读取不报错，仅在保存或运行（含 `trigger_async_run` / `preview`）前给出清晰 400 错误。
+- 最终落盘路径仍由 `resolve_safe_local_destination(target_root, effective_target_subdir, rel_file_path)` 拒绝任何 `..` 段并强制位于 `target_root` 之内。
 
 ## 3. 会话共享与全局限流
 
@@ -175,7 +180,8 @@
 
 - 所有下载以 `64 KB` 分块流式读取并写入 `.part` 临时文件；每块更新 `ProgressTracker` 快照（`current_file`、`current_rule`、`file_downloaded_bytes`、`file_total_bytes`、`percent`、`speed_bps`、`eta_seconds`、`files_completed`、`files_total`、`downloaded_files`、`downloaded_bytes`），并暴露在 `/api/overview` 的 `active_runs`。
 - 文件计数口径：`files_total` 是同一次运行中所有已枚举规则的待处理文件数之和（每条规则以其 `rule_id` 计入一次，重枚举覆盖该规则自身的计划数）；`files_completed` 是本次运行已结束处理的文件数（含跳过、去重命中与失败），始终满足 `0 <= files_completed <= files_total`；串行与 `parallel` 模式一致，不因规则切换或并行设置而覆盖/重复累加。
-- 速度 = 当前文件已传输字节增量 / 已耗时；ETA = 剩余字节 / 速度；无有效速度时 `eta_seconds=null`。
+- 速度 = 当前文件已传输字节增量 / 已耗时；ETA = 剩余字节 / 速度；无有效速度时 `eta_seconds=null`。多规则并行时任务级 `active_runs[].speed_bps` 为各活跃文件实时速率之和（同值暴露为 `total_speed_bps`）。
+- 文件状态表（`JobLockRegistry`，按 `(rule_id, remote_path)` 跟踪）：`downloading` 记录全部活跃文件的实时字节/百分比/速率/ETA/起止路径；`queued` 为规则枚举后经 `evaluate_file_pipeline` 去重/过滤后的真实待下载文件（排除 `AlreadyDownloaded` / `Excluded` / `NotIncluded` / `Outdated` / `SizeFiltered`，全局返回前 200 条并附 `queued_total`）；`recent` 为内存有界环形缓冲（最近 100 条 `completed` / `failed` / `skipped` 精简摘要，不写 SQLite）。每 64 KiB 仅原地更新单个活跃槽位，不深拷贝排队列表。
 
 ### 5.2 读超时看门狗
 
@@ -200,11 +206,12 @@
 
 ## 6. 运行中任务安全停止状态机
 
-状态：`running -> cancelling -> cancelled`（Job 运行记录 `job_runs.status` 最终为 `cancelled`）。
+状态：`running -> cancelling -> cancelled` 或 `running -> pausing -> paused`（Job 运行记录 `job_runs.status` 最终为 `cancelled` / `paused`，Job `last_status` 同步）。
 
 - `JobLockRegistry` 为每个活跃 Job 维护 `ActiveJobLockInfo`：
   - `cancel_event: threading.Event`
-  - `status: "running" | "cancelling"`
+  - `status: "running" | "cancelling" | "pausing"`
+  - `pause_requested: bool`
   - `active_sessions: set[RemoteSession]`
   - `snapshot: dict`（实时进度）
 - 取消触发（`POST /api/jobs/{job_id}/cancel` → `SyncEngine.cancel_job`）：
@@ -218,6 +225,12 @@
   4. 仅在 `execute_job` 最外层 `finally` 中调用 `locks.release(job_id)`，确保此时所有 `.part` 句柄已关闭、落盘逻辑完全退出；
   5. 取消不触发 `job.failed` 通知；已下载的文件仍可能触发单次运行汇总通知。
 - 取消后再次触发：锁释放前返回 409 / 调度跳过；锁释放后可立即重新运行并从保留的 `.part` 断点续传。
+
+方案 A 暂停/继续（复用 `.part` 断点续传与安全释锁）：
+
+- `POST /api/jobs/{job_id}/pause` → `SyncEngine.pause_job`：置位 `pause_requested` 与 `cancel_event`、状态置 `pausing`、对所有活跃会话 `force_abort()`；工作线程在 `finally` 中 `flush` + `fsync` 关闭 `.part` 后退出并释放锁；规则与运行终态写 `paused`，Job `last_status='paused'`，`last_error=NULL`，**不触发 `job.failed` 告警**。未运行时返回 409。
+- `POST /api/jobs/{job_id}/resume` → `SyncEngine.resume_job`：校验 `target_root` 后以 `trigger_type="resume"` 重新触发任务；去重记录已命中的已下完文件自动跳过，未完成文件从保留的 `.part` 续传。暂停期间定时/手动/启动触发被跳过（`skipped_paused` / 409 `JobPausedError`），必须显式 resume。
+- 启动恢复 `recover_interrupted_runs()` 只收敛 `running` 状态，保留 `paused`。
 
 ## 7. 磁盘水位预检与孤儿 `.part` 清理
 
@@ -235,6 +248,7 @@
 - 清理时机：应用 lifespan 启动时、`JobSchedulerManager.reload_all_jobs()` 每次同步调度时、每个定时触发执行前。
 - 扫描 `download_dir` 下所有 `*.part` 与 `*.part.meta`：
   - 跳过位于当前活跃 Job 目标目录内的文件；
+  - 跳过 `jobs.last_status = 'paused'` 任务的目标目录（任务级 `target_root` 及其各规则 `effective_target_subdir` 目录），保护长期暂停断点不被 7 天规则误删；
   - 修改时间早于 `now - part_retention_days * 86400`（默认 7 天）的 `.part` 删除并同时删除同名 `.part.meta`；
   - 无对应 `.part` 且超期的孤儿 `.part.meta` 删除；
   - 保留未超期文件。
@@ -245,6 +259,7 @@
 - 启动收口：应用 lifespan 在 `JobSchedulerManager.start()` 之前调用 `Database.recover_interrupted_runs()`，将崩溃残留的 `job_runs.status = 'running'` 置为 `failed`（补齐 `finished_at`），将 `jobs.last_status = 'running'` 置为 `failed`（补齐 `last_failure_at`），`error_message` / `last_error` 统一写为 `Interrupted by service restart`。
 - 启动即运行：`JobSchedulerManager.start()` 在 `reload_all_jobs()` 之后显式调用一次性的 `trigger_startup_jobs()`；仅对 `enabled=True` 且 `run_on_startup=True` 的任务调用 `engine.trigger_async_run(job.id, trigger_type="startup")`。后续 `reload_all_jobs()` / `sync_single_job()` 不重复触发；任务已持锁（`JobAlreadyRunningError`）时仅记日志并跳过。
 - 时区回退：`TZ` 无法解析时 `get_timezone()` 回退 UTC 并输出包含原 `TZ` 值与 `UTC` 的 warning 日志。
+- 启动日志单次输出：`setup_logging()` 在进程内锁下先清理并关闭既有 root / `fileflow` logger handlers 再安装唯一的 stdout + 滚动文件 + SSE/SQLite 三件套；`python -m backend.main` 直接向 `uvicorn.run(app, ...)` 传入 app 对象，避免以导入字符串重复执行 `backend.main` 模块（重复构建 app 与重复初始化）。
 
 ## 8. 通知防刷屏聚合与故障冷却状态机
 
@@ -381,6 +396,8 @@
 - `POST /api/jobs/{id}/toggle`：请求 `{"enabled": bool}` → `JobResponse`。
 - `POST /api/jobs/{id}/run`：异步启动整 Job；返回 `{"run_id","job_id","job_name","rule_id","status":"running"}`；已运行 409。
 - `POST /api/jobs/{id}/cancel`：请求取消活跃运行；返回 `{"job_id","job_name","run_id","status":"cancelling"}`；未运行 409；不存在 404。
+- `POST /api/jobs/{id}/pause`：请求暂停活跃运行；返回 `{"job_id","job_name","run_id","status":"pausing"}`；未运行 409；不存在 404。终态 `paused`，不触发失败告警。
+- `POST /api/jobs/{id}/resume`：以 `trigger_type="resume"` 异步继续暂停任务；返回 `{"run_id","job_id","job_name","rule_id","status":"running"}`；运行中 409；非法 `target_root` 400；不存在 404。
 - `POST /api/jobs/{id}/rules/{rule_id}/run`：异步运行单条规则（`rule_id` 支持 ID 或名称）；返回同上。
 - `POST /api/jobs/{id}/rules/{rule_id}/preview`：已保存规则 Dry-Run；返回 `RulePreviewResult`：`job_name`、`rule_name`、`remote_path`、`effective_target_dir`、`enumerated_files`、`pruned_dirs`、`will_download_count`、`will_download_bytes`、`skipped_count`、`reason_counts`、`files[]`（`remote_path`、`relative_path`、`filename`、`size`、`mtime_utc`、`mtime_epoch`、`local_target_path`、`action`、`reason`、`detail`）。
 - `POST /api/jobs/preview-rule`：草稿规则 Dry-Run；请求 `{"connection_ref","job_id"?,"job_name"?,"target_root"?,"rule": DirectoryRulePayload}`。
@@ -389,7 +406,19 @@
 
 `DirectoryRulePayload`：`id`、`name`、`enabled`、`remote_path`、`target_subdir`、`recursive`、`exclude_dirs[]`、`time_filter{mode,value,start,end}`、`include[]`、`exclude[]`、`min_file_size`、`max_file_size`、`delete_remote_after_download`。
 
-### 9.7 运行记录、日志与 SSE
+### 9.7 传输快照（`GET /api/transfers`）
+
+只读视图（鉴权同其他 API）：
+
+- `summary`：`active_files`（活跃下载文件数）、`queued_files`（真实待下载队列总数）、`paused_jobs`、`active_jobs`、`total_speed_bps`（全部活跃流速率之和）。
+- `downloading[]`：`job_id`、`job_name`、`rule_id`、`rule_name`、`filename`、`remote_path`、`local_path`、`downloaded_bytes`、`total_bytes`、`percent`、`speed_bps`、`eta_seconds`、`started_at`。
+- `queued[]` / `queued_total`：经 `evaluate_file_pipeline` 过滤后的真实待下载文件（全局最多返回前 200 条，`queued_total` 为真实总数）。
+- `paused[]`：来自 `jobs.last_status = 'paused'` 的任务摘要（`job_id`、`job_name`、`last_status`、`last_run_at`、`target_root`、`effective_target_root`、`rules_count` 等）。
+- `recent[]`：最近 100 条已结束文件摘要（`completed` / `failed` / `skipped`，含 `filename`、`remote_path`、`local_path`、`downloaded_bytes`、`total_bytes`、`finished_at`、可选 `error`）。
+
+`/api/overview` 与 `/api/system/settings` 透出 `download_dir`；`/api/overview` 另返回 `allowed_download_roots` 与 `is_container`。
+
+### 9.8 运行记录、日志与 SSE
 
 - `GET /api/runs?job_id=&limit=50` → 运行记录列表，每项含 `summary` 解析对象。
 - `GET /api/logs?job_id=&rule_id=&run_id=&level=&search=&limit=250` → 脱敏后的持久化日志（按时间正序）。
@@ -402,4 +431,5 @@
 - `404`：连接/任务/规则/通知渠道不存在。
 - `409`：任务已运行（重复触发/删除）、任务未运行（取消）。
 - `401`：启用认证时缺少或无效凭据。
-- 运行状态：`success`（全部规则无失败）、`partial`（存在文件级失败但有其他成功）、`failed`（连接/规则致命错误、主机密钥不匹配、磁盘不足）、`cancelled`（用户安全取消）、`skipped_locked`（调度冲突跳过）。
+- 运行状态：`success`（全部规则无失败）、`partial`（存在文件级失败但有其他成功）、`failed`（连接/规则致命错误、主机密钥不匹配、磁盘不足）、`cancelled`（用户安全取消）、`paused`（用户暂停，保留 `.part`，不告警）、`skipped_locked`（调度冲突跳过）、`skipped_paused`（暂停期间调度触发跳过）；状态值统一由 `backend/contracts.py::JobLifecycleStatus` 声明。
+- 容器模式 `target_root` 越界：保存/运行前返回 400，提示改填相对路径或以 `/download/` 开头。

@@ -461,6 +461,22 @@ def _click_text_focused(cdp: CDP, text: str) -> None:
         raise AssertionError(f"button not found: {text}")
 
 
+def _open_advanced_settings(cdp: CDP) -> bool:
+    return bool(
+        cdp.eval(
+            """(() => {
+  const details = document.querySelector('details.gs-advanced');
+  if (!details) return false;
+  if (!details.open) {
+    const summary = details.querySelector('summary');
+    if (summary) summary.click();
+  }
+  return details.open;
+})()"""
+        )
+    )
+
+
 def _send_key(cdp: CDP, key: str, code: str, vk: int, modifiers: int = 0) -> None:
     params = {
         "key": key,
@@ -553,6 +569,21 @@ def _assert_focus_trap_and_escape(cdp: CDP, context: str, failures: list[str]) -
         failures.append(f"[{context}] focus was not restored to opener after dialog close")
 
 
+def _read_devtools_port(port_file: Path, timeout: float = 10.0) -> int:
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        if port_file.exists():
+            try:
+                lines = port_file.read_text(encoding="utf-8").strip().splitlines()
+                if lines and lines[0].strip():
+                    return int(lines[0].strip())
+            except (OSError, ValueError) as exc:
+                last_error = exc
+        time.sleep(0.05)
+    raise AssertionError(f"Edge did not expose readable DevToolsActivePort: {last_error}")
+
+
 def _launch_edge_cdp(profile_dir: Path):
     profile_dir.mkdir(parents=True, exist_ok=True)
     edge = subprocess.Popen(
@@ -577,9 +608,7 @@ def _launch_edge_cdp(profile_dir: Path):
     deadline = time.time() + 20
     while time.time() < deadline and not port_file.exists():
         time.sleep(0.05)
-    if not port_file.exists():
-        raise AssertionError("Edge did not expose DevToolsActivePort")
-    devtools_port = int(port_file.read_text(encoding="utf-8").splitlines()[0].strip())
+    devtools_port = _read_devtools_port(port_file)
     deadline = time.time() + 10
     ws_url = None
     while time.time() < deadline:
@@ -695,8 +724,7 @@ def test_ui_v162_four_viewports_two_themes_browser_gate(tmp_path: Path) -> None:
         deadline = time.time() + 20
         while time.time() < deadline and not port_file.exists():
             time.sleep(0.05)
-        assert port_file.exists(), "Edge did not expose DevToolsActivePort"
-        devtools_port = int(port_file.read_text(encoding="utf-8").splitlines()[0].strip())
+        devtools_port = _read_devtools_port(port_file)
         deadline = time.time() + 10
         ws_url = None
         while time.time() < deadline:
@@ -739,7 +767,8 @@ def test_ui_v162_four_viewports_two_themes_browser_gate(tmp_path: Path) -> None:
                     failures.append(f"[{width}x{height}/{theme}/initial] {err}")
 
                 steps: list[tuple[str, callable, str, bool | None]] = []
-                steps.append(("概览", lambda: _click_text(cdp, "概览"), "document.querySelector('h1')?.textContent === '概览' && !!document.querySelector('.gs-kpi-grid')", False))
+                steps.append(("概览", lambda: _click_text(cdp, "概览"), "document.querySelector('h1')?.textContent === '概览' && !!document.querySelector('.gs-kpi-grid') && document.querySelectorAll('.gs-skeleton').length === 0", False))
+                steps.append(("下载列表", lambda: _click_text(cdp, "下载列表"), "document.querySelector('h1')?.textContent === '下载列表' && document.querySelectorAll('.gs-kpi-cell').length === 4 && document.querySelectorAll('.gs-tabs [role=\"tab\"]').length === 4 && document.querySelectorAll('.gs-skeleton').length === 0", False))
                 steps.append(("同步任务", lambda: _click_text(cdp, "同步任务"), "document.querySelector('h1')?.textContent === '同步任务' && document.querySelectorAll('.gs-skeleton').length === 0", False))
                 steps.append(("新建任务抽屉", lambda: _click_text(cdp, "新建任务"), "!!document.querySelector('[role=\"dialog\"]')", True))
                 steps.append(("关闭任务抽屉", lambda: _click_text(cdp, "取消", scope="document.querySelector('[role=\"dialog\"]')"), "!document.querySelector('[role=\"dialog\"]')", False))
@@ -844,9 +873,13 @@ def test_ui_v162_text_input_focus_retention(tmp_path: Path) -> None:
         _wait_until(cdp, "!!document.querySelector('[role=\"dialog\"]')")
         time.sleep(0.12)
         _type_with_focus_probe(cdp, "#job-name", "focusjob", "任务抽屉/任务名称", failures)
-        _type_with_focus_probe(cdp, "#job-root", "focusroot", "任务抽屉/目标目录", failures)
+        if not _open_advanced_settings(cdp):
+            failures.append("[任务抽屉/高级设置] unable to open advanced settings")
+        time.sleep(0.05)
+        _type_with_focus_probe(cdp, "#job-root", "focusroot", "任务抽屉/目标根目录", failures)
         _type_with_focus_probe(cdp, "#job-schedule", "focuscron", "任务抽屉/Cron表达式", failures)
         _type_with_focus_probe(cdp, 'input[id^="rule-name-"]', "focusrule", "任务抽屉/规则名称", failures)
+        _type_with_focus_probe(cdp, 'input[id^="rule-subdir-"]', "focusdir", "任务抽屉/本地子目录", failures)
         _assert_focus_trap_and_escape(cdp, "任务抽屉/Tab与Esc", failures)
 
         # 连接抽屉
@@ -1049,7 +1082,10 @@ def test_ui_v162_run_on_startup_toggle_browser(tmp_path: Path) -> None:
             failures.append("[启动即运行] edit drawer did not echo run_on_startup=True")
         cdp.eval("document.querySelector('#job-run-on-startup')?.click()")
         _wait_until(cdp, "document.querySelector('#job-run-on-startup')?.getAttribute('aria-checked') === 'false'")
-        _type_with_focus_probe(cdp, "#job-root", "focusroot", "任务抽屉/目标目录", failures)
+        if not _open_advanced_settings(cdp):
+            failures.append("[启动即运行/高级设置] unable to open advanced settings")
+        time.sleep(0.05)
+        _type_with_focus_probe(cdp, "#job-root", "focusroot", "任务抽屉/目标根目录", failures)
         _click_text(cdp, "保存", scope="document.querySelector('[role=\"dialog\"]')")
         _wait_until(cdp, "!document.querySelector('[role=\"dialog\"]')")
         deadline = time.time() + 8
@@ -1088,3 +1124,242 @@ def test_ui_v162_run_on_startup_toggle_browser(tmp_path: Path) -> None:
             pass
 
     assert not failures, "run_on_startup browser failures:\n" + "\n".join(failures[:40])
+
+
+def test_ui_v162_transfers_and_path_preview_browser(tmp_path: Path) -> None:
+    dist_index = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "index.html"
+    assert dist_index.exists(), "frontend/dist not built; run pnpm build before pytest"
+
+    download_dir = (tmp_path / "download").resolve()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        download_dir=download_dir,
+        log_dir=tmp_path / "logs",
+        db_path=tmp_path / "data" / "fileflow.db",
+        log_file=tmp_path / "logs" / "agent.log",
+        auth_enabled=False,
+        is_container=True,
+        allowed_download_roots=(download_dir,),
+    )
+    settings.ensure_directories()
+    app = create_app(settings)
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and not server.started:
+        time.sleep(0.05)
+    assert server.started, "uvicorn test server failed to start"
+    _seed_app_data(app, settings)
+
+    job = app.state.db.list_jobs(settings.download_dir)[0]
+    rule = job.directory_rules[0]
+    now = datetime.now(timezone.utc).isoformat()
+    with app.state.db.write_tx() as conn:
+        conn.execute(
+            "UPDATE jobs SET last_status = ?, last_error = ?, last_run_at = ? WHERE id = ?",
+            ("paused", "Paused by user", now, job.id),
+        )
+    locks = app.state.engine.locks
+    locks.set_downloading(
+        (rule.id, "/firmware/cp4/fw.puf"),
+        {
+            "job_id": job.id,
+            "job_name": job.name,
+            "rule_id": rule.id,
+            "rule_name": rule.name,
+            "filename": "fw.puf",
+            "remote_path": "/firmware/cp4/fw.puf",
+            "local_path": str(download_dir / "cp4" / "fw.puf"),
+            "downloaded_bytes": 1048576,
+            "total_bytes": 4194304,
+            "percent": 25.0,
+            "speed_bps": 524288.0,
+            "eta_seconds": 6.0,
+            "started_at": now,
+        },
+    )
+    locks.set_rule_queued(
+        job_id=job.id,
+        job_name=job.name,
+        rule_id=rule.id,
+        rule_name=rule.name,
+        entries=[
+            {
+                "job_id": job.id,
+                "job_name": job.name,
+                "rule_id": rule.id,
+                "rule_name": rule.name,
+                "filename": "next.puf",
+                "remote_path": "/firmware/cp4/next.puf",
+                "local_path": str(download_dir / "cp4" / "next.puf"),
+                "total_bytes": 2097152,
+            }
+        ],
+    )
+    locks.add_recent(
+        {
+            "job_id": job.id,
+            "job_name": job.name,
+            "rule_id": rule.id,
+            "rule_name": rule.name,
+            "filename": "done.puf",
+            "remote_path": "/firmware/cp4/done.puf",
+            "local_path": str(download_dir / "cp4" / "done.puf"),
+            "status": "completed",
+            "downloaded_bytes": 3145728,
+            "total_bytes": 3145728,
+            "finished_at": now,
+        }
+    )
+    base_url = f"http://127.0.0.1:{port}/"
+
+    profile_dir = tmp_path / "edge-profile-transfers"
+    edge = None
+    ws = None
+    failures: list[str] = []
+    try:
+        edge, ws, cdp = _launch_edge_cdp(profile_dir)
+        cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+        )
+        cdp.clear_events()
+        cdp.send("Page.navigate", {"url": f"{base_url}?case=transfers-preview"})
+        _wait_until(
+            cdp,
+            "document.readyState === 'complete' && !!document.querySelector('h1') && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+
+        _click_text(cdp, "查看下载列表")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '下载列表' && document.querySelectorAll('.gs-kpi-cell').length === 4 && document.querySelectorAll('.gs-tabs [role=\"tab\"]').length === 4 && document.body.textContent.includes('fw.puf')",
+        )
+        time.sleep(0.12)
+        cdp.drain()
+        _assert_audit(_audit(cdp), "1440x900/light/下载列表", failures, expect_dialog=False)
+        kpi_labels = cdp.eval("[...document.querySelectorAll('.gs-kpi-label')].map((el) => el.textContent.trim())")
+        if kpi_labels != ["下载中", "排队中", "总速率", "活跃任务"]:
+            failures.append(f"[下载列表] unexpected KPI labels: {kpi_labels}")
+        tab_labels = cdp.eval("[...document.querySelectorAll('.gs-tabs [role=\"tab\"]')].map((el) => el.textContent.trim())")
+        if tab_labels != ["下载中", "排队中", "已暂停", "近期完成"]:
+            failures.append(f"[下载列表] unexpected tab labels: {tab_labels}")
+
+        _click_text(cdp, "排队中")
+        _wait_until(
+            cdp,
+            "document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '排队中' && document.body.textContent.includes('next.puf')",
+        )
+        _click_text(cdp, "已暂停")
+        _wait_until(
+            cdp,
+            "document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '已暂停' && document.body.textContent.includes('固件同步')",
+        )
+        if not cdp.eval(
+            "[...document.querySelectorAll('table button')].some((b) => b.textContent.replace(/\\s+/g, ' ').trim() === '继续')"
+        ):
+            failures.append("[下载列表/已暂停] 继续 button missing")
+        _click_text(cdp, "近期完成")
+        _wait_until(
+            cdp,
+            "document.querySelector('[role=\"tab\"][aria-selected=\"true\"]')?.textContent === '近期完成' && document.body.textContent.includes('done.puf')",
+        )
+
+        _click_text(cdp, "同步任务")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '同步任务' && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        _wait_until(
+            cdp,
+            "[...document.querySelectorAll('.gs-status-chip')].some((el) => el.textContent.trim() === '已暂停')",
+        )
+        if not cdp.eval(
+            "[...document.querySelectorAll('tbody button')].some((b) => b.textContent.replace(/\\s+/g, ' ').trim() === '继续')"
+        ):
+            failures.append("[同步任务] paused row 继续 button missing")
+
+        _click_text_focused(cdp, "新建任务")
+        _wait_until(cdp, "!!document.querySelector('[role=\"dialog\"]')")
+        time.sleep(0.12)
+        collapsed = cdp.eval(
+            "(() => { const d = document.querySelector('details.gs-advanced'); const root = document.querySelector('#job-root'); return !!d && !d.open && (!root || !root.checkVisibility()); })()"
+        )
+        if not collapsed:
+            failures.append("[任务抽屉] 高级设置默认应折叠并隐藏目标根目录")
+        if not _open_advanced_settings(cdp):
+            failures.append("[任务抽屉] 高级设置无法展开")
+        time.sleep(0.05)
+        root_visible = cdp.eval(
+            "(() => { const root = document.querySelector('#job-root'); return !!root && root.checkVisibility(); })()"
+        )
+        if not root_visible:
+            failures.append("[任务抽屉] 展开高级设置后未见目标根目录")
+        preview_initial = cdp.eval("document.querySelector('.gs-path-preview-value')?.textContent || ''")
+        preview_label = cdp.eval("document.querySelector('.gs-path-preview')?.textContent || ''")
+        if not preview_initial.endswith("root") or "实际落盘" not in preview_label:
+            failures.append(f"[规则表单] 初始实际落盘预览异常: {preview_initial!r}")
+        _type_with_focus_probe(
+            cdp,
+            'input[id^="rule-subdir-"]',
+            "快思聪/firmware/rmc4",
+            "任务抽屉/本地子目录",
+            failures,
+        )
+        preview_sub = cdp.eval("document.querySelector('.gs-path-preview-value')?.textContent || ''")
+        if not all(part in preview_sub for part in ("快思聪", "firmware", "rmc4")):
+            failures.append(f"[规则表单] 实际落盘预览未实时更新: {preview_sub!r}")
+        _type_with_focus_probe(cdp, "#job-root", "/outside/root", "任务抽屉/目标根目录", failures)
+        danger = cdp.eval(
+            "(() => { const box = document.querySelector('.gs-path-preview'); return { text: box ? box.textContent : '', danger: !!document.querySelector('.gs-path-preview--danger'), role: box ? box.getAttribute('role') : null }; })()"
+        )
+        if not danger["danger"] or "越界" not in danger["text"]:
+            failures.append(f"[规则表单] 容器越界路径未给出危险提示: {danger}")
+        time.sleep(0.08)
+        cdp.drain()
+        _assert_audit(_audit(cdp), "1440x900/light/任务抽屉-路径预览", failures, expect_dialog=True)
+
+        _send_key(cdp, "Escape", "Escape", 27)
+        _wait_until(cdp, "!document.querySelector('[role=\"dialog\"]')")
+        cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+        )
+        _click_text(cdp, "下载列表")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '下载列表' && document.querySelectorAll('.gs-kpi-cell').length === 4 && document.body.textContent.includes('fw.puf')",
+        )
+        time.sleep(0.12)
+        cdp.drain()
+        _assert_audit(_audit(cdp), "390x844/light/下载列表", failures, expect_dialog=False)
+
+        cdp.drain()
+        for err in cdp.errors():
+            failures.append(f"[下载列表/console] {err}")
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
+        if edge is not None:
+            try:
+                edge.terminate()
+                edge.wait(timeout=5)
+            except Exception:
+                try:
+                    edge.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(profile_dir, ignore_errors=True)
+        try:
+            server.should_exit = True
+            thread.join(timeout=8)
+        except Exception:
+            pass
+
+    assert not failures, "Transfers and path preview failures:\n" + "\n".join(failures[:40])

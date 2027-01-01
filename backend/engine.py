@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -14,9 +15,16 @@ import posixpath
 import shutil
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
-from .contracts import NotificationEventType
+from .contracts import (
+    JOB_STATUS_CANCELLED,
+    JOB_STATUS_FAILED,
+    JOB_STATUS_PARTIAL,
+    JOB_STATUS_PAUSED,
+    JOB_STATUS_SUCCESS,
+    NotificationEventType,
+)
 from .db import Database
 from .dialers.base import DialerRegistry
 from .filters import (
@@ -35,7 +43,7 @@ from .models import (
     RulePreviewResult,
 )
 from .notifiers.base import NotificationEvent
-from .settings import Settings
+from .settings import DownloadPathPolicy, Settings
 from .transports.base import (
     GlobalConnectionLimiter,
     HostKeyVerificationError,
@@ -51,10 +59,16 @@ from .transports.base import (
 logger = logging.getLogger("fileflow.engine")
 
 READ_CHUNK_SIZE = 64 * 1024
+TRANSFER_QUEUED_LIMIT = 200
+TRANSFER_RECENT_LIMIT = 100
 
 
 class JobAlreadyRunningError(RuntimeError):
     """Raised when triggering a Job that currently holds an active non-reentrant lock."""
+
+
+class JobPausedError(RuntimeError):
+    """Raised when triggering a paused Job without an explicit resume."""
 
 
 class InsufficientDiskSpaceError(RuntimeError):
@@ -71,6 +85,7 @@ class ActiveJobLockInfo:
     started_at: str
     cancel_event: threading.Event = field(default_factory=threading.Event)
     status: str = "running"
+    pause_requested: bool = False
     active_sessions: set[RemoteSession] = field(default_factory=set)
     snapshot: dict[str, Any] = field(default_factory=dict)
 
@@ -81,6 +96,9 @@ class JobLockRegistry:
     def __init__(self) -> None:
         self._guard = threading.Lock()
         self._active: dict[str, ActiveJobLockInfo] = {}
+        self._downloading: dict[tuple[str, str], dict[str, Any]] = {}
+        self._queued: dict[tuple[str, str], dict[str, Any]] = {}
+        self._recent: deque[dict[str, Any]] = deque(maxlen=TRANSFER_RECENT_LIMIT)
 
     def try_acquire(
         self,
@@ -134,19 +152,35 @@ class JobLockRegistry:
             if info is not None:
                 info.active_sessions.discard(session)
 
-    def request_cancel(self, job_id: str) -> ActiveJobLockInfo | None:
-        with self._guard:
-            info = self._active.get(job_id)
-            if info is None:
-                return None
-            info.status = "cancelling"
-            info.cancel_event.set()
-            sessions = list(info.active_sessions)
+    def _abort_sessions(self, sessions: list[RemoteSession]) -> None:
         for session in sessions:
             try:
                 session.force_abort()
             except Exception:
                 logger.warning("force_abort failed for active session", exc_info=True)
+
+    def request_cancel(self, job_id: str) -> ActiveJobLockInfo | None:
+        with self._guard:
+            info = self._active.get(job_id)
+            if info is None:
+                return None
+            info.pause_requested = False
+            info.status = "cancelling"
+            info.cancel_event.set()
+            sessions = list(info.active_sessions)
+        self._abort_sessions(sessions)
+        return info
+
+    def request_pause(self, job_id: str) -> ActiveJobLockInfo | None:
+        with self._guard:
+            info = self._active.get(job_id)
+            if info is None:
+                return None
+            info.pause_requested = True
+            info.status = "pausing"
+            info.cancel_event.set()
+            sessions = list(info.active_sessions)
+        self._abort_sessions(sessions)
         return info
 
     def update_snapshot(self, job_id: str, snapshot: dict[str, Any]) -> None:
@@ -165,12 +199,111 @@ class JobLockRegistry:
             info = self._active.get(job_id)
             return info.cancel_event if info is not None else None
 
+    # ---------------- Transfer snapshot state ----------------
+
+    def set_downloading(self, key: tuple[str, str], slot: dict[str, Any]) -> None:
+        with self._guard:
+            self._downloading[key] = slot
+
+    def remove_downloading(self, key: tuple[str, str]) -> None:
+        with self._guard:
+            self._downloading.pop(key, None)
+
+    def set_rule_queued(
+        self,
+        *,
+        job_id: str,
+        job_name: str,
+        rule_id: str,
+        rule_name: str,
+        entries: list[dict[str, Any]],
+    ) -> None:
+        with self._guard:
+            self._queued[(job_id, rule_id)] = {
+                "job_id": job_id,
+                "job_name": job_name,
+                "rule_id": rule_id,
+                "rule_name": rule_name,
+                "entries": list(entries[:TRANSFER_QUEUED_LIMIT]),
+                "total": len(entries),
+                "consumed": set(),
+            }
+
+    def remove_queued(self, job_id: str, rule_id: str, remote_path: str) -> None:
+        with self._guard:
+            bucket = self._queued.get((job_id, rule_id))
+            if bucket is None:
+                for (jid, _rid), candidate in self._queued.items():
+                    if jid == job_id and candidate.get("rule_id") == rule_id:
+                        bucket = candidate
+                        break
+            if bucket is None:
+                return
+            consumed = bucket.setdefault("consumed", set())
+            if remote_path in consumed:
+                return
+            consumed.add(remote_path)
+            entries = bucket["entries"]
+            for idx, item in enumerate(entries):
+                if item.get("remote_path") == remote_path:
+                    entries.pop(idx)
+                    break
+            if int(bucket["total"]) > 0:
+                bucket["total"] = int(bucket["total"]) - 1
+
+    def clear_rule_queued(self, job_id: str, rule_id: str) -> None:
+        with self._guard:
+            self._queued.pop((job_id, rule_id), None)
+
+    def add_recent(self, entry: dict[str, Any]) -> None:
+        with self._guard:
+            self._recent.append(dict(entry))
+
+    def clear_job_transfers(self, job_id: str) -> None:
+        with self._guard:
+            for key in [k for k, v in self._downloading.items() if v.get("job_id") == job_id]:
+                self._downloading.pop(key, None)
+            for key in [k for k in self._queued if k[0] == job_id]:
+                self._queued.pop(key, None)
+
+    def transfers_snapshot(self) -> dict[str, Any]:
+        with self._guard:
+            downloading = [dict(v) for v in self._downloading.values()]
+            queued: list[dict[str, Any]] = []
+            queued_total = 0
+            for bucket in self._queued.values():
+                queued_total += int(bucket["total"])
+                for item in bucket["entries"]:
+                    if len(queued) >= TRANSFER_QUEUED_LIMIT:
+                        break
+                    queued.append(dict(item))
+            recent = [dict(v) for v in self._recent]
+            active_jobs = len(self._active)
+        total_speed_bps = round(
+            sum(float(item.get("speed_bps") or 0.0) for item in downloading), 2
+        )
+        return {
+            "summary": {
+                "active_files": len(downloading),
+                "queued_files": queued_total,
+                "paused_jobs": 0,
+                "active_jobs": active_jobs,
+                "total_speed_bps": total_speed_bps,
+            },
+            "downloading": downloading,
+            "queued": queued[:TRANSFER_QUEUED_LIMIT],
+            "queued_total": queued_total,
+            "paused": [],
+            "recent": recent,
+        }
+
     def list_active(self) -> list[dict[str, Any]]:
         with self._guard:
             out: list[dict[str, Any]] = []
             for v in self._active.values():
                 snapshot = dict(v.snapshot)
-                cancelling = v.cancel_event.is_set() or v.status == "cancelling"
+                pausing = bool(v.pause_requested and v.cancel_event.is_set())
+                cancelling = bool(v.cancel_event.is_set() and not v.pause_requested)
                 item = {
                     "job_id": v.job_id,
                     "job_name": v.job_name,
@@ -178,14 +311,17 @@ class JobLockRegistry:
                     "trigger_type": v.trigger_type,
                     "rule_id": v.rule_id,
                     "started_at": v.started_at,
-                    "status": "cancelling" if cancelling else v.status,
+                    "status": "pausing" if pausing else ("cancelling" if cancelling else v.status),
                     "cancelling": cancelling,
+                    "pausing": pausing,
+                    "pause_requested": bool(v.pause_requested),
                     "current_file": None,
                     "current_rule": None,
                     "file_downloaded_bytes": 0,
                     "file_total_bytes": 0,
                     "percent": 0.0,
                     "speed_bps": 0.0,
+                    "total_speed_bps": 0.0,
                     "eta_seconds": None,
                     "files_completed": 0,
                     "files_total": 0,
@@ -193,14 +329,18 @@ class JobLockRegistry:
                     "downloaded_bytes": 0,
                 }
                 item.update(snapshot)
-                item["status"] = "cancelling" if cancelling else v.status
+                item["status"] = (
+                    "pausing" if pausing else ("cancelling" if cancelling else v.status)
+                )
                 item["cancelling"] = cancelling
+                item["pausing"] = pausing
+                item["pause_requested"] = bool(v.pause_requested)
                 out.append(item)
             return out
 
 
 class ProgressTracker:
-    """Thread-safe live run progress snapshot (current file, percent, speed, ETA)."""
+    """Thread-safe live run progress snapshot + per-file transfer table."""
 
     def __init__(
         self,
@@ -225,20 +365,29 @@ class ProgressTracker:
             "file_total_bytes": 0,
             "percent": 0.0,
             "speed_bps": 0.0,
+            "total_speed_bps": 0.0,
             "eta_seconds": None,
             "files_completed": 0,
             "files_total": 0,
             "downloaded_files": 0,
             "downloaded_bytes": 0,
         }
-        self._file_base = 0
-        self._file_started = time.monotonic()
+        self._active: dict[tuple[str, str], dict[str, Any]] = {}
+        self._tls = threading.local()
         self._last_emit = 0.0
         self._planned_by_rule: dict[str, int] = {}
         self._flush_locked()
 
     def _flush_locked(self) -> None:
         self._locks.update_snapshot(self._job_id, self._snap)
+
+    def _update_total_speed_locked(self) -> float:
+        total = round(
+            sum(float(slot.get("speed_bps") or 0.0) for slot in self._active.values()), 2
+        )
+        self._snap["speed_bps"] = total
+        self._snap["total_speed_bps"] = total
+        return total
 
     def set_rule(
         self,
@@ -257,51 +406,175 @@ class ProgressTracker:
             self._snap["files_total"] = sum(self._planned_by_rule.values())
             self._flush_locked()
 
-    def start_file(self, filename: str, rule_name: str, total_bytes: int, offset: int) -> None:
+    def set_queued(
+        self,
+        *,
+        entries: list[dict[str, Any]],
+        rule_id: str,
+        rule_name: str,
+    ) -> None:
+        self._locks.set_rule_queued(
+            job_id=self._job_id,
+            job_name=str(self._snap["job_name"]),
+            rule_id=rule_id,
+            rule_name=rule_name,
+            entries=entries,
+        )
+
+    def start_file(
+        self,
+        filename: str,
+        rule_name: str,
+        total_bytes: int,
+        offset: int,
+        *,
+        rule_id: str | None = None,
+        remote_path: str | None = None,
+        local_path: str | None = None,
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rid = rule_id or f"name:{rule_name}"
+        rpath = remote_path or filename
+        key = (rid, rpath)
         with self._lock:
+            existing = self._active.get(key)
+            started_at = str(existing["started_at"]) if existing else now_iso
+            percent = (
+                round(min(100.0, offset / total_bytes * 100.0), 2) if total_bytes > 0 else 0.0
+            )
+            slot: dict[str, Any] = {
+                "job_id": self._job_id,
+                "job_name": self._snap["job_name"],
+                "rule_id": rid,
+                "rule_name": rule_name,
+                "filename": filename,
+                "remote_path": rpath,
+                "local_path": local_path or "",
+                "downloaded_bytes": int(offset),
+                "total_bytes": int(total_bytes),
+                "percent": percent,
+                "speed_bps": 0.0,
+                "eta_seconds": None,
+                "started_at": started_at,
+            }
+            self._active[key] = slot
+            self._locks.set_downloading(key, slot)
+            if remote_path is not None:
+                self._locks.remove_queued(self._job_id, rid, rpath)
             self._snap["current_file"] = filename
             self._snap["current_rule"] = rule_name
             self._snap["file_total_bytes"] = int(total_bytes)
             self._snap["file_downloaded_bytes"] = int(offset)
-            self._snap["percent"] = (
-                round(min(100.0, offset / total_bytes * 100.0), 2) if total_bytes > 0 else 0.0
-            )
-            self._snap["speed_bps"] = 0.0
+            self._snap["percent"] = percent
             self._snap["eta_seconds"] = None
-            self._file_base = int(offset)
-            self._file_started = time.monotonic()
+            self._update_total_speed_locked()
             self._last_emit = 0.0
+            self._tls.key = key
+            self._tls.base = int(offset)
+            self._tls.started = time.monotonic()
             self._flush_locked()
 
     def update_file(self, downloaded_total: int, *, force: bool = False) -> None:
         now = time.monotonic()
         with self._lock:
-            total = int(self._snap["file_total_bytes"])
+            key = getattr(self._tls, "key", None)
+            slot = self._active.get(key) if key is not None else None
+            if slot is None:
+                return
+            total = int(slot["total_bytes"])
             done = int(downloaded_total)
-            elapsed = max(now - self._file_started, 1e-6)
-            transferred = max(0, done - self._file_base)
-            speed = transferred / elapsed if elapsed > 0 else 0.0
-            self._snap["file_downloaded_bytes"] = done
-            self._snap["percent"] = (
+            elapsed = max(now - getattr(self._tls, "started", now), 1e-6)
+            transferred = max(0, done - int(getattr(self._tls, "base", 0)))
+            speed = round(transferred / elapsed if elapsed > 0 else 0.0, 2)
+            slot["downloaded_bytes"] = done
+            slot["percent"] = (
                 round(min(100.0, done / total * 100.0), 2) if total > 0 else 100.0
             )
-            self._snap["speed_bps"] = round(speed, 2)
+            slot["speed_bps"] = speed
             if speed > 0 and total > done:
-                self._snap["eta_seconds"] = round((total - done) / speed, 2)
+                slot["eta_seconds"] = round((total - done) / speed, 2)
             else:
-                self._snap["eta_seconds"] = 0.0 if total and done >= total else None
+                slot["eta_seconds"] = 0.0 if total and done >= total else None
+            self._snap["current_file"] = slot["filename"]
+            self._snap["current_rule"] = slot["rule_name"]
+            self._snap["file_total_bytes"] = total
+            self._snap["file_downloaded_bytes"] = done
+            self._snap["percent"] = slot["percent"]
+            self._snap["eta_seconds"] = slot["eta_seconds"]
+            self._update_total_speed_locked()
             if force or now - self._last_emit >= 0.05:
                 self._last_emit = now
                 self._flush_locked()
 
-    def finish_file(self, *, downloaded: bool, transferred: int) -> None:
+    def finish_file(
+        self,
+        *,
+        downloaded: bool,
+        transferred: int,
+        status: str | None = None,
+        error: str | None = None,
+        rule_id: str | None = None,
+        rule_name: str | None = None,
+        filename: str | None = None,
+        remote_path: str | None = None,
+        local_path: str | None = None,
+        total_bytes: int | None = None,
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
+            key = getattr(self._tls, "key", None)
+            slot = self._active.pop(key, None) if key is not None else None
+            if key is not None:
+                try:
+                    del self._tls.key
+                except AttributeError:
+                    pass
+                self._locks.remove_downloading(key)
+            source: dict[str, Any] | None = slot
+            if source is None and (filename or remote_path or rule_id):
+                resolved_name = filename or (
+                    remote_path.rsplit("/", 1)[-1] if remote_path else ""
+                )
+                source = {
+                    "job_id": self._job_id,
+                    "job_name": self._snap["job_name"],
+                    "rule_id": rule_id or "",
+                    "rule_name": rule_name or self._snap["current_rule"] or "",
+                    "filename": resolved_name,
+                    "remote_path": remote_path or resolved_name,
+                    "local_path": local_path or "",
+                    "downloaded_bytes": int(transferred) if downloaded else 0,
+                    "total_bytes": int(total_bytes if total_bytes is not None else 0),
+                }
+            if source is not None:
+                outcome = status or ("completed" if downloaded else "skipped")
+                entry: dict[str, Any] = {
+                    "job_id": source["job_id"],
+                    "job_name": source["job_name"],
+                    "rule_id": source["rule_id"],
+                    "rule_name": source["rule_name"],
+                    "filename": source["filename"],
+                    "remote_path": source["remote_path"],
+                    "local_path": source["local_path"],
+                    "status": outcome,
+                    "downloaded_bytes": (
+                        int(source.get("downloaded_bytes") or 0)
+                        if outcome == "completed" or downloaded
+                        else 0
+                    ),
+                    "total_bytes": int(source.get("total_bytes") or 0),
+                    "finished_at": now_iso,
+                }
+                if error:
+                    entry["error"] = str(error)
+                self._locks.add_recent(entry)
             self._snap["files_completed"] = int(self._snap["files_completed"]) + 1
             if downloaded:
                 self._snap["downloaded_files"] = int(self._snap["downloaded_files"]) + 1
                 self._snap["downloaded_bytes"] = int(self._snap["downloaded_bytes"]) + int(
                     transferred
                 )
+            self._update_total_speed_locked()
             self._flush_locked()
 
     def finish(self, status: str) -> None:
@@ -481,10 +754,36 @@ class SyncEngine:
             gid = int(s_gid) if s_gid and s_gid.strip() else self.settings.default_gid
         return uid, gid
 
+    def _path_policy(self) -> DownloadPathPolicy:
+        return self.settings.download_path_policy()
+
     def _effective_target_root(self, job: JobResponse) -> Path:
+        return self._path_policy().resolve_target_root(job.target_root)
+
+    def _paused_job_protected_dirs(self, job: JobResponse) -> list[Path]:
+        try:
+            root = self._effective_target_root(job)
+        except ValueError:
+            logger.warning(
+                "Paused job '%s' has an invalid target_root; skipping .part protection for it",
+                job.name,
+            )
+            return []
+        dirs: list[Path] = []
         if job.target_root:
-            return Path(job.target_root).resolve()
-        return self.settings.download_dir.resolve()
+            dirs.append(root)
+        for rule in job.directory_rules:
+            try:
+                subdir = rule.effective_target_subdir or rule.compute_effective_target_subdir()
+                dest = (root / subdir).resolve()
+                dest.relative_to(root)
+                if dest not in dirs:
+                    dirs.append(dest)
+            except ValueError:
+                continue
+        if not dirs:
+            dirs.append(root)
+        return dirs
 
     # ---------------- Disk watermark & orphan cleanup ----------------
 
@@ -505,13 +804,22 @@ class SyncEngine:
         root = self.settings.download_dir.resolve()
         if not root.exists():
             return 0
+        protected: list[Path] = list(active_dirs or ())
         if active_dirs is None:
-            active_dirs = set()
             for info in self.locks.list_active():
                 job = self.db.get_job(info["job_id"], self.settings.download_dir)
                 if job is not None:
-                    active_dirs.add(self._effective_target_root(job))
-        active_resolved = [p.resolve() for p in active_dirs]
+                    try:
+                        protected.append(self._effective_target_root(job))
+                    except ValueError:
+                        logger.warning(
+                            "Active job '%s' has an invalid target_root; skipping protection",
+                            job.name,
+                        )
+        for job in self.db.list_jobs(self.settings.download_dir):
+            if job.last_status == JOB_STATUS_PAUSED:
+                protected.extend(self._paused_job_protected_dirs(job))
+        active_resolved = [p.resolve() for p in protected]
 
         def _is_active(path: Path) -> bool:
             rp = path.resolve()
@@ -675,11 +983,7 @@ class SyncEngine:
         conn_row = self.db.get_connection_row(connection_ref)
         if not conn_row:
             raise KeyError(f"Connection '{connection_ref}' not found")
-        target_root = (
-            Path(target_root_override).resolve()
-            if target_root_override
-            else self.settings.download_dir.resolve()
-        )
+        target_root = self._path_policy().resolve_target_root(target_root_override)
         rule_dump = rule_payload.model_dump()
         rule_dump.pop("id", None)
         rule_resp = DirectoryRuleResponse(
@@ -767,7 +1071,15 @@ class SyncEngine:
                         encoding="utf-8",
                     )
 
-                progress.start_file(entry.name, rule.name, entry.size, offset)
+                progress.start_file(
+                    entry.name,
+                    rule.name,
+                    entry.size,
+                    offset,
+                    rule_id=rule.id,
+                    remote_path=entry.full_path,
+                    local_path=str(local_dest),
+                )
                 bytes_transferred = 0
 
                 if offset < entry.size or entry.size == 0:
@@ -944,6 +1256,7 @@ class SyncEngine:
         gid: int | None,
         progress: ProgressTracker,
         cancel_event: threading.Event,
+        is_paused: Callable[[], bool] | None = None,
     ) -> RuleExecutionSummary:
         eff_target_dir = (target_root / rule.effective_target_subdir).resolve()
         summary = RuleExecutionSummary(
@@ -989,9 +1302,9 @@ class SyncEngine:
                 progress.set_rule(rule.name, len(enumerated), rule_key=rule.id)
 
                 remaining_bytes = sum(e.size for e, _ in enumerated)
+                prepared: list[tuple[RemoteEntry, str, Path, Any]] = []
+                queued_entries: list[dict[str, Any]] = []
                 for entry, rel_path in enumerated:
-                    if cancel_event.is_set():
-                        raise TransferCancelledError("Job cancelled during rule execution")
                     local_dest = resolve_safe_local_destination(
                         target_root,
                         rule.effective_target_subdir,
@@ -1011,14 +1324,45 @@ class SyncEngine:
                         default_tz=self.settings.tz,
                         reference_now_utc=now_utc,
                     )
+                    prepared.append((entry, rel_path, local_dest, decision))
+                    if decision.should_download:
+                        queued_entries.append(
+                            {
+                                "job_id": job.id,
+                                "job_name": job.name,
+                                "rule_id": rule.id,
+                                "rule_name": rule.name,
+                                "filename": entry.name,
+                                "remote_path": entry.full_path,
+                                "local_path": str(local_dest),
+                                "total_bytes": entry.size,
+                            }
+                        )
+                progress.set_queued(
+                    entries=queued_entries, rule_id=rule.id, rule_name=rule.name
+                )
+                del queued_entries
 
+                for entry, rel_path, local_dest, decision in prepared:
+                    if cancel_event.is_set():
+                        raise TransferCancelledError("Job cancelled during rule execution")
                     if not decision.should_download:
                         summary.skipped_files += 1
                         summary.reason_counts[decision.reason] = (
                             summary.reason_counts.get(decision.reason, 0) + 1
                         )
                         remaining_bytes -= entry.size
-                        progress.finish_file(downloaded=False, transferred=0)
+                        progress.finish_file(
+                            downloaded=False,
+                            transferred=0,
+                            status="skipped",
+                            rule_id=rule.id,
+                            rule_name=rule.name,
+                            filename=entry.name,
+                            remote_path=entry.full_path,
+                            local_path=str(local_dest),
+                            total_bytes=entry.size,
+                        )
                         logger.info(
                             "Skipped %s [%s]: %s",
                             entry.full_path,
@@ -1048,7 +1392,11 @@ class SyncEngine:
                             summary.reason_counts["DigestExists"] = (
                                 summary.reason_counts.get("DigestExists", 0) + 1
                             )
-                            progress.finish_file(downloaded=False, transferred=0)
+                            progress.finish_file(
+                                downloaded=False,
+                                transferred=0,
+                                status="skipped",
+                            )
                         else:
                             summary.downloaded_files += 1
                             summary.downloaded_bytes += transferred
@@ -1056,20 +1404,31 @@ class SyncEngine:
                             summary.reason_counts["Downloaded"] = (
                                 summary.reason_counts.get("Downloaded", 0) + 1
                             )
-                            progress.finish_file(downloaded=True, transferred=transferred)
+                            progress.finish_file(
+                                downloaded=True,
+                                transferred=transferred,
+                                status="completed",
+                            )
                     except (TransferCancelledError, HostKeyVerificationError, InsufficientDiskSpaceError):
                         raise
                     except Exception as file_exc:
                         summary.failed_files += 1
                         summary.errors.append(f"{entry.full_path}: {file_exc}")
-                        progress.finish_file(downloaded=False, transferred=0)
+                        progress.finish_file(
+                            downloaded=False,
+                            transferred=0,
+                            status="failed",
+                            error=str(file_exc),
+                        )
                     finally:
                         remaining_bytes -= entry.size
 
+                self.locks.clear_rule_queued(job.id, rule.id)
+
                 rule_status = (
-                    "failed"
+                    JOB_STATUS_FAILED
                     if summary.failed_files > 0 and summary.downloaded_files == 0
-                    else ("partial" if summary.failed_files > 0 else "success")
+                    else (JOB_STATUS_PARTIAL if summary.failed_files > 0 else JOB_STATUS_SUCCESS)
                 )
                 self.db.update_rule_run_status(
                     rule.id,
@@ -1087,11 +1446,12 @@ class SyncEngine:
                     len(summary.pruned_dirs),
                 )
             except TransferCancelledError:
+                paused = bool(is_paused and is_paused())
                 self.db.update_rule_run_status(
                     rule.id,
-                    status="cancelled",
+                    status=JOB_STATUS_PAUSED if paused else JOB_STATUS_CANCELLED,
                     downloaded_count=summary.downloaded_files,
-                    error_message="Cancelled by user",
+                    error_message="Paused by user" if paused else "Cancelled by user",
                 )
                 raise
             except (HostKeyVerificationError, InsufficientDiskSpaceError) as fatal_rule_exc:
@@ -1135,6 +1495,59 @@ class SyncEngine:
             "status": "cancelling",
         }
 
+    def pause_job(self, job_ref: str) -> dict[str, Any] | None:
+        job = self.db.get_job(job_ref, self.settings.download_dir)
+        if not job:
+            raise KeyError(f"Job '{job_ref}' not found")
+        info = self.locks.request_pause(job.id)
+        if info is None:
+            return None
+        holder = self.locks.get(job.id)
+        run_id = holder.run_id if holder is not None else info.run_id
+        logger.info("Pause requested for job '%s' (run=%s)", job.name, run_id)
+        return {
+            "job_id": job.id,
+            "job_name": job.name,
+            "run_id": run_id,
+            "status": "pausing",
+        }
+
+    def resume_job(self, job_ref: str) -> dict[str, Any]:
+        job = self.db.get_job(job_ref, self.settings.download_dir)
+        if not job:
+            raise KeyError(f"Job '{job_ref}' not found")
+        self._effective_target_root(job)
+        if self.locks.is_running(job.id):
+            raise JobAlreadyRunningError(f"Job '{job.name}' is already running")
+        return self.trigger_async_run(job.id, trigger_type="resume")
+
+    def transfers_snapshot(self) -> dict[str, Any]:
+        snapshot = self.locks.transfers_snapshot()
+        paused: list[dict[str, Any]] = []
+        for job in self.db.list_jobs(self.settings.download_dir):
+            if job.last_status != JOB_STATUS_PAUSED:
+                continue
+            try:
+                effective_root = str(self._effective_target_root(job))
+            except ValueError:
+                effective_root = job.effective_target_root
+            paused.append(
+                {
+                    "job_id": job.id,
+                    "job_name": job.name,
+                    "job_enabled": job.enabled,
+                    "last_status": job.last_status,
+                    "last_run_at": job.last_run_at,
+                    "last_error": job.last_error,
+                    "target_root": job.target_root,
+                    "effective_target_root": effective_root,
+                    "rules_count": len(job.directory_rules),
+                }
+            )
+        snapshot["paused"] = paused
+        snapshot["summary"]["paused_jobs"] = len(paused)
+        return snapshot
+
     def execute_job(
         self,
         job_ref: str,
@@ -1146,9 +1559,20 @@ class SyncEngine:
         job = self.db.get_job(job_ref, self.settings.download_dir)
         if not job:
             raise KeyError(f"Job '{job_ref}' not found")
+        if job.last_status == JOB_STATUS_PAUSED and trigger_type != "resume":
+            if trigger_type in ("schedule", "startup"):
+                with log_context_scope(job_id=job.id, job_name=job.name):
+                    logger.info(
+                        "Job '%s' is paused; skipping %s trigger until resumed",
+                        job.name,
+                        trigger_type,
+                    )
+                return {"status": "skipped_paused", "job_id": job.id, "job_name": job.name}
+            raise JobPausedError(f"Job '{job.name}' is paused; resume it first")
         conn_row = self.db.get_connection_row(job.connection_id)
         if not conn_row:
             raise KeyError(f"Connection '{job.connection_ref}' not found")
+        target_root = self._effective_target_root(job)
 
         selected_rules: list[DirectoryRuleResponse]
         target_rule_name: str | None = None
@@ -1180,6 +1604,10 @@ class SyncEngine:
 
         handle = self.locks.get(job.id)
         cancel_event = handle.cancel_event if handle is not None else threading.Event()
+
+        def _is_paused() -> bool:
+            return bool(handle is not None and handle.pause_requested)
+
         run_id = preallocated_run_id
         run_started = time.monotonic()
 
@@ -1201,7 +1629,6 @@ class SyncEngine:
                 run_id=run_id,
                 trigger_type=trigger_type,
             )
-            target_root = self._effective_target_root(job)
             target_root.mkdir(parents=True, exist_ok=True)
             uid, gid = self._effective_uid_gid(job)
             remote_host = f"{conn_row['host']}:{conn_row['port']}"
@@ -1320,6 +1747,7 @@ class SyncEngine:
                                 gid=gid,
                                 progress=progress,
                                 cancel_event=cancel_event,
+                                is_paused=_is_paused,
                             )
                             rule_summaries.append(res)
                     else:
@@ -1338,6 +1766,7 @@ class SyncEngine:
                                     gid=gid,
                                     progress=progress,
                                     cancel_event=cancel_event,
+                                    is_paused=_is_paused,
                                 ): rule
                                 for rule in selected_rules
                             }
@@ -1377,20 +1806,23 @@ class SyncEngine:
                 if fatal_error:
                     all_errors.insert(0, fatal_error)
 
-                if cancelled:
-                    final_status = "cancelled"
+                if _is_paused():
+                    final_status = JOB_STATUS_PAUSED
+                    err_summary = "Paused by user"
+                elif cancelled:
+                    final_status = JOB_STATUS_CANCELLED
                     err_summary = "Cancelled by user"
                 elif fatal_error:
-                    final_status = "failed"
+                    final_status = JOB_STATUS_FAILED
                     err_summary = "; ".join(all_errors[:3]) if all_errors else fatal_error
                 elif tot_failed > 0 and tot_dl == 0 and len(all_errors) >= len(selected_rules):
-                    final_status = "failed"
+                    final_status = JOB_STATUS_FAILED
                     err_summary = "; ".join(all_errors[:3]) if all_errors else None
                 elif tot_failed > 0:
-                    final_status = "partial"
+                    final_status = JOB_STATUS_PARTIAL
                     err_summary = "; ".join(all_errors[:3]) if all_errors else None
                 else:
-                    final_status = "success"
+                    final_status = JOB_STATUS_SUCCESS
                     err_summary = None
 
                 elapsed = round(time.monotonic() - run_started, 3)
@@ -1496,7 +1928,7 @@ class SyncEngine:
                         )
                     )
 
-                if final_status == "failed":
+                if final_status == JOB_STATUS_FAILED:
                     self._emit_event(
                         NotificationEvent(
                             event_type=NotificationEventType.JOB_FAILED,
@@ -1511,7 +1943,7 @@ class SyncEngine:
                             data={"error": err_summary, "run_id": run_id},
                         )
                     )
-                elif final_status == "success":
+                elif final_status == JOB_STATUS_SUCCESS:
                     self._emit_event(
                         NotificationEvent(
                             event_type=NotificationEventType.JOB_RECOVERED,
@@ -1540,27 +1972,29 @@ class SyncEngine:
                     "rules": summary_payload["rules"],
                 }
         except TransferCancelledError:
-            cancelled_status = "cancelled"
+            paused_stop = bool(handle is not None and handle.pause_requested)
+            stop_status = JOB_STATUS_PAUSED if paused_stop else JOB_STATUS_CANCELLED
+            stop_message = "Paused by user" if paused_stop else "Cancelled by user"
             self.db.finish_job_run(
                 run_id or "",
                 job_id=job.id,
-                status=cancelled_status,
+                status=stop_status,
                 scanned_files=0,
                 downloaded_files=0,
                 downloaded_bytes=0,
                 skipped_files=0,
                 failed_files=0,
                 pruned_dirs=0,
-                error_message="Cancelled by user",
-                summary={"cancelled": True},
+                error_message=stop_message,
+                summary={"paused": True} if paused_stop else {"cancelled": True},
             )
             return {
                 "run_id": run_id,
                 "job_id": job.id,
                 "job_name": job.name,
-                "status": cancelled_status,
+                "status": stop_status,
                 "downloaded_files": 0,
-                "error_message": "Cancelled by user",
+                "error_message": stop_message,
             }
         except InsufficientDiskSpaceError as exc:
             self._emit_event(
@@ -1628,6 +2062,7 @@ class SyncEngine:
                     logger.exception("Failed to persist failure state for job '%s'", job.name)
             raise
         finally:
+            self.locks.clear_job_transfers(job.id)
             self.locks.release(job.id)
 
     def trigger_async_run(
@@ -1640,6 +2075,17 @@ class SyncEngine:
         job = self.db.get_job(job_ref, self.settings.download_dir)
         if not job:
             raise KeyError(f"Job '{job_ref}' not found")
+        if job.last_status == JOB_STATUS_PAUSED and trigger_type != "resume":
+            if trigger_type in ("schedule", "startup"):
+                with log_context_scope(job_id=job.id, job_name=job.name):
+                    logger.info(
+                        "Job '%s' is paused; skipping %s trigger until resumed",
+                        job.name,
+                        trigger_type,
+                    )
+                return {"status": "skipped_paused", "job_id": job.id, "job_name": job.name}
+            raise JobPausedError(f"Job '{job.name}' is paused; resume it first")
+        self._effective_target_root(job)
 
         rule_obj: DirectoryRuleResponse | None = None
         if only_rule_id:
