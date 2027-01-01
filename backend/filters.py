@@ -18,6 +18,20 @@ _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([wdhms])", re.IGNORECASE)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DATETIME_SPACE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(?:\.\d+)?)?$")
 
+SKIP_REASON_LABELS_ZH: dict[str, str] = {
+    "NotIncluded": "未匹配包含规则",
+    "Excluded": "规则排除",
+    "Outdated": "时间过早",
+    "SizeFiltered": "大小不符",
+    "AlreadyDownloaded": "已下载去重",
+    "DigestExists": "摘要重复",
+    "WillDownload": "可下载",
+}
+
+
+def skip_reason_label_zh(reason: str) -> str:
+    return SKIP_REASON_LABELS_ZH.get(reason, reason)
+
 
 def parse_relative_duration(expr: str) -> timedelta:
     """Parse relative expressions such as '30d', '12h', '45m', '2w', '1d12h'."""
@@ -98,25 +112,25 @@ def check_time_window(
         assert tf.value is not None
         threshold = parse_time_to_utc(tf.value, default_tz, is_upper_bound=False)
         if file_dt < threshold:
-            return False, f"mtime {file_dt.isoformat()} < since {threshold.isoformat()}"
+            return False, f"文件时间 {file_dt.isoformat()} 早于截止时间 {threshold.isoformat()}"
         return True, None
 
     if tf.mode == "before":
         assert tf.value is not None
         threshold = parse_time_to_utc(tf.value, default_tz, is_upper_bound=True)
         if file_dt > threshold:
-            return False, f"mtime {file_dt.isoformat()} > before {threshold.isoformat()}"
+            return False, f"文件时间 {file_dt.isoformat()} 晚于截止时间 {threshold.isoformat()}"
         return True, None
 
     if tf.mode == "range":
         if tf.start:
             start_dt = parse_time_to_utc(tf.start, default_tz, is_upper_bound=False)
             if file_dt < start_dt:
-                return False, f"mtime {file_dt.isoformat()} < range.start {start_dt.isoformat()}"
+                return False, f"文件时间 {file_dt.isoformat()} 早于起始时间 {start_dt.isoformat()}"
         if tf.end:
             end_dt = parse_time_to_utc(tf.end, default_tz, is_upper_bound=True)
             if file_dt > end_dt:
-                return False, f"mtime {file_dt.isoformat()} > range.end {end_dt.isoformat()}"
+                return False, f"文件时间 {file_dt.isoformat()} 晚于结束时间 {end_dt.isoformat()}"
         return True, None
 
     if tf.mode == "last":
@@ -124,7 +138,9 @@ def check_time_window(
         delta = parse_relative_duration(tf.value)
         threshold = now_utc - delta
         if file_dt < threshold:
-            return False, f"mtime {file_dt.isoformat()} < last({tf.value}) {threshold.isoformat()}"
+            return False, (
+                f"文件时间 {file_dt.isoformat()} 早于最近 {tf.value} 的截止时间 {threshold.isoformat()}"
+            )
         return True, None
 
     return True, None
@@ -276,13 +292,13 @@ def evaluate_file_pipeline(
         return FilterDecision(
             should_download=False,
             reason="NotIncluded",
-            detail=f"Does not match include patterns {rule.include}",
+            detail=f"未匹配包含规则 {rule.include}",
         )
     if rule.exclude and matches_any_pattern(filename, rel_path, rule.exclude):
         return FilterDecision(
             should_download=False,
             reason="Excluded",
-            detail=f"Matches exclude patterns {rule.exclude}",
+            detail=f"命中排除规则 {rule.exclude}",
         )
 
     passes_time, time_detail = check_time_window(
@@ -298,13 +314,13 @@ def evaluate_file_pipeline(
         return FilterDecision(
             should_download=False,
             reason="SizeFiltered",
-            detail=f"size {size} B < min_file_size {rule.min_file_size} B",
+            detail=f"文件大小 {size} B 小于最小文件大小限制 {rule.min_file_size} B",
         )
     if rule.max_file_size is not None and size > rule.max_file_size:
         return FilterDecision(
             should_download=False,
             reason="SizeFiltered",
-            detail=f"size {size} B > max_file_size {rule.max_file_size} B",
+            detail=f"文件大小 {size} B 大于最大文件大小限制 {rule.max_file_size} B",
         )
 
     remote_dir = posixpath.dirname(remote_full_path) or "/"
@@ -312,7 +328,7 @@ def evaluate_file_pipeline(
         return FilterDecision(
             should_download=False,
             reason="AlreadyDownloaded",
-            detail="Matched recorded (job_id, rule_id, host, path, filename, mtime, size)",
+            detail="已匹配历史下载记录（任务、规则、主机、路径、文件名、修改时间与大小一致）",
         )
 
     if local_dest.exists() and local_dest.is_file():
@@ -324,7 +340,7 @@ def evaluate_file_pipeline(
                     return FilterDecision(
                         should_download=False,
                         reason="DigestExists",
-                        detail=f"Local file matches existing SHA-256 digest {local_digest[:12]}...",
+                        detail=f"本地文件 SHA-256 摘要 {local_digest[:12]}... 与已校验文件一致",
                     )
         except OSError:
             pass

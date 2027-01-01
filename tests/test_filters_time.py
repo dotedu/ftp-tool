@@ -17,6 +17,7 @@ from backend.filters import (
     parse_time_to_utc,
     resolve_safe_local_destination,
     should_prune_directory,
+    skip_reason_label_zh,
 )
 from backend.logging_setup import secret_registry
 from backend.models import DirectoryRuleResponse, TimeFilterConfig, parse_byte_size
@@ -137,10 +138,24 @@ def test_six_stage_pipeline_with_snapshot_dedup(tmp_path: Path) -> None:
     )
     assert evaluate_file_pipeline(**kwargs).reason == "WillDownload"
 
-    assert evaluate_file_pipeline(**{**kwargs, "filename": "x.txt", "rel_path": "x.txt", "remote_full_path": "/x.txt"}).reason == "NotIncluded"
-    assert evaluate_file_pipeline(**{**kwargs, "filename": "fw_beta.puf", "rel_path": "fw_beta.puf", "remote_full_path": "/fw_beta.puf"}).reason == "Excluded"
-    assert evaluate_file_pipeline(**{**kwargs, "mtime_epoch": int(datetime(2026, 5, 1, tzinfo=timezone.utc).timestamp())}).reason == "Outdated"
-    assert evaluate_file_pipeline(**{**kwargs, "size": 2048}).reason == "SizeFiltered"
+    not_included = evaluate_file_pipeline(**{**kwargs, "filename": "x.txt", "rel_path": "x.txt", "remote_full_path": "/x.txt"})
+    assert not_included.reason == "NotIncluded"
+    assert not_included.detail == "未匹配包含规则 ['*.puf']"
+    excluded = evaluate_file_pipeline(**{**kwargs, "filename": "fw_beta.puf", "rel_path": "fw_beta.puf", "remote_full_path": "/fw_beta.puf"})
+    assert excluded.reason == "Excluded"
+    assert excluded.detail == "命中排除规则 ['*beta*']"
+    outdated = evaluate_file_pipeline(**{**kwargs, "mtime_epoch": int(datetime(2026, 5, 1, tzinfo=timezone.utc).timestamp())})
+    assert outdated.reason == "Outdated"
+    assert outdated.detail == "文件时间 2026-05-01T00:00:00+00:00 早于截止时间 2026-06-01T00:00:00+00:00"
+    size_filtered = evaluate_file_pipeline(**{**kwargs, "size": 2048})
+    assert size_filtered.reason == "SizeFiltered"
+    assert size_filtered.detail == "文件大小 2048 B 大于最大文件大小限制 1024 B"
+    assert skip_reason_label_zh("Outdated") == "时间过早"
+    assert skip_reason_label_zh("Excluded") == "规则排除"
+    assert skip_reason_label_zh("NotIncluded") == "未匹配包含规则"
+    assert skip_reason_label_zh("SizeFiltered") == "大小不符"
+    assert skip_reason_label_zh("AlreadyDownloaded") == "已下载去重"
+    assert skip_reason_label_zh("DigestExists") == "摘要重复"
 
     import hashlib
 

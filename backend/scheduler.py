@@ -95,11 +95,11 @@ class JobSchedulerManager:
                 self.engine.trigger_async_run(job.id, trigger_type="startup")
                 triggered += 1
             except JobAlreadyRunningError:
-                logger.info("Startup run skipped for job '%s': already running", job.name)
+                logger.info("任务「%s」正在运行，跳过本次启动触发", job.name)
             except Exception as exc:
-                logger.error("Failed to trigger startup run for job '%s': %s", job.name, exc)
+                logger.error("触发任务「%s」的启动运行失败：%s", job.name, exc)
         if triggered:
-            logger.info("Startup runs triggered: %d job(s)", triggered)
+            logger.info("已触发启动运行：%d 个任务", triggered)
 
     def shutdown(self) -> None:
         if self._started:
@@ -121,7 +121,7 @@ class JobSchedulerManager:
         try:
             self.engine.cleanup_orphan_parts()
         except Exception as exc:
-            logger.warning("Orphan .part cleanup failed: %s", exc)
+            logger.warning("清理孤儿 .part 文件失败：%s", exc)
         jobs = self.db.list_jobs(self.settings.download_dir)
         scheduled_count = 0
         for job in jobs:
@@ -139,8 +139,8 @@ class JobSchedulerManager:
                 )
                 scheduled_count += 1
             except Exception as exc:
-                logger.error("Failed to schedule job '%s' (cron=%r): %s", job.name, job.schedule, exc)
-        logger.info("Scheduler synchronized: %d active job(s) scheduled", scheduled_count)
+                logger.error("调度任务「%s」失败（cron=%r）：%s", job.name, job.schedule, exc)
+        logger.info("调度器同步完成：已调度 %d 个已启用任务", scheduled_count)
 
     def sync_single_job(self, job_id: str) -> None:
         if not self._started:

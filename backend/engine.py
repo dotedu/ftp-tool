@@ -33,6 +33,7 @@ from .filters import (
     evaluate_file_pipeline,
     resolve_safe_local_destination,
     should_prune_directory,
+    skip_reason_label_zh,
 )
 from .logging_setup import log_context_scope
 from .models import (
@@ -61,6 +62,41 @@ logger = logging.getLogger("fileflow.engine")
 READ_CHUNK_SIZE = 64 * 1024
 TRANSFER_QUEUED_LIMIT = 200
 TRANSFER_RECENT_LIMIT = 100
+
+_TRIGGER_TYPE_LABELS_ZH: dict[str, str] = {
+    "manual_job": "手动",
+    "manual": "手动",
+    "schedule": "定时",
+    "startup": "启动",
+    "resume": "继续",
+}
+
+_JOB_STATUS_LABELS_ZH: dict[str, str] = {
+    "idle": "空闲",
+    "running": "运行中",
+    "success": "成功",
+    "partial": "部分成功",
+    "failed": "失败",
+    "cancelled": "已取消",
+    "paused": "已暂停",
+}
+
+_EXECUTION_MODE_LABELS_ZH: dict[str, str] = {
+    "serial": "串行",
+    "parallel": "并行",
+}
+
+
+def _trigger_label_zh(trigger_type: str) -> str:
+    return _TRIGGER_TYPE_LABELS_ZH.get(trigger_type, trigger_type)
+
+
+def _job_status_label_zh(status: str) -> str:
+    return _JOB_STATUS_LABELS_ZH.get(status, status)
+
+
+def _execution_mode_label_zh(mode: str) -> str:
+    return _EXECUTION_MODE_LABELS_ZH.get(mode, mode)
 
 
 class JobAlreadyRunningError(RuntimeError):
@@ -157,7 +193,7 @@ class JobLockRegistry:
             try:
                 session.force_abort()
             except Exception:
-                logger.warning("force_abort failed for active session", exc_info=True)
+                logger.warning("强制中止活动会话失败", exc_info=True)
 
     def request_cancel(self, job_id: str) -> ActiveJobLockInfo | None:
         with self._guard:
@@ -623,7 +659,7 @@ def apply_chown_tree(target_root: Path, leaf_file: Path, uid: int | None, gid: i
         return
     chown_fn = getattr(os, "chown", None)
     if chown_fn is None:
-        logger.debug("os.chown unavailable on current OS; skipping chown(%s, %s)", uid, gid)
+        logger.debug("当前系统不支持 os.chown，跳过 chown(%s, %s)", uid, gid)
         return
 
     eff_uid = uid if uid is not None else -1
@@ -648,10 +684,10 @@ def apply_chown_tree(target_root: Path, leaf_file: Path, uid: int | None, gid: i
         try:
             chown_fn(p, eff_uid, eff_gid)
         except PermissionError as exc:
-            logger.warning("Insufficient permissions to chown(%s, %s) on %s: %s", eff_uid, eff_gid, p, exc)
+            logger.warning("权限不足，无法对 %s 执行 chown(%s, %s)：%s", p, eff_uid, eff_gid, exc)
             break
         except OSError as exc:
-            logger.warning("Failed to chown(%s, %s) on %s: %s", eff_uid, eff_gid, p, exc)
+            logger.warning("对 %s 执行 chown(%s, %s) 失败：%s", p, eff_uid, eff_gid, exc)
             break
 
 
@@ -681,7 +717,7 @@ def enumerate_remote_directory(
                 if should_prune_directory(entry.name, rel_entry, exclude_dirs):
                     pruned_dirs.append(entry.full_path)
                     logger.info(
-                        "Pruned excluded remote directory during traversal: %s (exclude_dirs=%s)",
+                        "遍历时已清理被排除的远程目录：%s（exclude_dirs=%s）",
                         entry.full_path,
                         exclude_dirs,
                     )
@@ -766,7 +802,7 @@ class SyncEngine:
             root = self._effective_target_root(job)
         except ValueError:
             logger.warning(
-                "Paused job '%s' has an invalid target_root; skipping .part protection for it",
+                "已暂停的任务「%s」target_root 无效，跳过其 .part 保护",
                 job.name,
             )
             return []
@@ -814,7 +850,7 @@ class SyncEngine:
                         protected.append(self._effective_target_root(job))
                     except ValueError:
                         logger.warning(
-                            "Active job '%s' has an invalid target_root; skipping protection",
+                            "运行中的任务「%s」target_root 无效，跳过 .part 保护",
                             job.name,
                         )
         for job in self.db.list_jobs(self.settings.download_dir):
@@ -844,9 +880,9 @@ class SyncEngine:
                 part.unlink(missing_ok=True)
                 meta.unlink(missing_ok=True)
                 removed += 1
-                logger.info("Removed stale orphan .part file: %s", part)
+                logger.info("已清理过期的孤儿 .part 文件：%s", part)
             except OSError as exc:
-                logger.warning("Failed to remove orphan .part %s: %s", part, exc)
+                logger.warning("删除孤儿 .part 文件失败：%s（%s）", part, exc)
         for meta in list(root.rglob("*.part.meta")):
             if not meta.is_file() or _is_active(meta):
                 continue
@@ -858,9 +894,9 @@ class SyncEngine:
                     continue
                 meta.unlink(missing_ok=True)
                 removed += 1
-                logger.info("Removed orphan .part.meta file: %s", meta)
+                logger.info("已清理孤儿 .part.meta 文件：%s", meta)
             except OSError as exc:
-                logger.warning("Failed to remove orphan .part.meta %s: %s", meta, exc)
+                logger.warning("删除孤儿 .part.meta 文件失败：%s（%s）", meta, exc)
         return removed
 
     # ---------------- Notifications ----------------
@@ -871,7 +907,7 @@ class SyncEngine:
         try:
             self.notifier.emit(event)
         except Exception:
-            logger.warning("Failed to enqueue notification event %s", event.event_type, exc_info=True)
+            logger.warning("通知事件 %s 入队失败", event.event_type, exc_info=True)
 
     # ---------------- Preview / Dry-Run ----------------
 
@@ -1055,7 +1091,7 @@ class SyncEngine:
                             offset = cur_size
                             if offset < entry.size:
                                 logger.info(
-                                    "Resuming .part download for %s at %d/%d bytes (attempt %d/%d)",
+                                    "断点续传 .part 文件 %s：从 %d/%d 字节继续（第 %d/%d 次尝试）",
                                     entry.full_path,
                                     offset,
                                     entry.size,
@@ -1154,8 +1190,9 @@ class SyncEngine:
                         digest=digest,
                     )
                     logger.info(
-                        "Skipped %s [DigestExists]: SHA-256 %s matches existing verified file %s",
+                        "跳过 %s [%s]：SHA-256 %s 与已校验的本地文件 %s 一致",
                         entry.full_path,
+                        skip_reason_label_zh("DigestExists"),
                         digest[:12],
                         local_dest,
                     )
@@ -1191,7 +1228,7 @@ class SyncEngine:
                 )
 
                 logger.info(
-                    "Downloaded %s -> %s (%d B, sha256=%s)",
+                    "下载完成 %s -> %s（%d B，sha256=%s）",
                     entry.full_path,
                     local_dest,
                     entry.size,
@@ -1202,12 +1239,12 @@ class SyncEngine:
                     try:
                         with ctx.checkout_session() as session:
                             session.delete_file(entry.full_path)
-                        logger.warning("Deleted remote file after verified download: %s", entry.full_path)
+                        logger.warning("校验下载完成后已删除远程文件：%s", entry.full_path)
                     except TransferCancelledError:
                         raise
                     except Exception as del_exc:
                         logger.warning(
-                            "Failed to delete remote file after download %s: %s",
+                            "下载完成后删除远程文件失败：%s（%s）",
                             entry.full_path,
                             del_exc,
                         )
@@ -1223,17 +1260,17 @@ class SyncEngine:
                 if attempt < max_attempts:
                     sleep_s = min(base_delay * (2 ** (attempt - 1)), 30.0)
                     logger.warning(
-                        "Attempt %d/%d failed for %s (%s); reconnecting and retrying in %.1fs",
+                        "%s 第 %d/%d 次下载失败（%s），重新连接并在 %.1f 秒后重试",
+                        entry.full_path,
                         attempt,
                         max_attempts,
-                        entry.full_path,
                         exc,
                         sleep_s,
                     )
                     self._sleep_with_cancel(sleep_s, cancel_event)
                 else:
                     logger.error(
-                        "Failed downloading %s after %d attempt(s): %s",
+                        "%s 在 %d 次尝试后下载失败：%s",
                         entry.full_path,
                         max_attempts,
                         exc,
@@ -1276,11 +1313,11 @@ class SyncEngine:
             run_id=run_id,
         ):
             logger.info(
-                "Starting rule '%s': remote=%s -> local=%s (recursive=%s, exclude_dirs=%s)",
+                "开始执行规则「%s」：远程=%s -> 本地=%s（递归=%s，exclude_dirs=%s）",
                 rule.name,
                 rule.remote_path,
                 eff_target_dir,
-                rule.recursive,
+                "是" if rule.recursive else "否",
                 rule.exclude_dirs,
             )
             try:
@@ -1365,9 +1402,9 @@ class SyncEngine:
                             total_bytes=entry.size,
                         )
                         logger.info(
-                            "Skipped %s [%s]: %s",
+                            "跳过 %s [%s]：%s",
                             entry.full_path,
-                            decision.reason,
+                            skip_reason_label_zh(decision.reason),
                             decision.detail or "",
                         )
                         continue
@@ -1438,7 +1475,7 @@ class SyncEngine:
                     error_message="; ".join(summary.errors[:3]) if summary.errors else None,
                 )
                 logger.info(
-                    "Finished rule '%s': scanned=%d, downloaded=%d, skipped=%d, failed=%d, pruned_dirs=%d",
+                    "规则「%s」执行结束：扫描=%d，下载=%d，跳过=%d，失败=%d，清理目录=%d",
                     rule.name,
                     summary.scanned_files,
                     summary.downloaded_files,
@@ -1473,7 +1510,7 @@ class SyncEngine:
                     downloaded_count=summary.downloaded_files,
                     error_message=err_msg,
                 )
-                logger.error("Rule '%s' aborted with error: %s", rule.name, err_msg)
+                logger.error("规则「%s」执行出错中止：%s", rule.name, err_msg)
 
         return summary
 
@@ -1488,7 +1525,7 @@ class SyncEngine:
             return None
         holder = self.locks.get(job.id)
         run_id = holder.run_id if holder is not None else info.run_id
-        logger.info("Cancellation requested for job '%s' (run=%s)", job.name, run_id)
+        logger.info("已请求取消任务「%s」（run=%s）", job.name, run_id)
         return {
             "job_id": job.id,
             "job_name": job.name,
@@ -1505,7 +1542,7 @@ class SyncEngine:
             return None
         holder = self.locks.get(job.id)
         run_id = holder.run_id if holder is not None else info.run_id
-        logger.info("Pause requested for job '%s' (run=%s)", job.name, run_id)
+        logger.info("已请求暂停任务「%s」（run=%s）", job.name, run_id)
         return {
             "job_id": job.id,
             "job_name": job.name,
@@ -1564,9 +1601,9 @@ class SyncEngine:
             if trigger_type in ("schedule", "startup"):
                 with log_context_scope(job_id=job.id, job_name=job.name):
                     logger.info(
-                        "Job '%s' is paused; skipping %s trigger until resumed",
+                        "任务「%s」已暂停，跳过%s触发，恢复后再执行",
                         job.name,
-                        trigger_type,
+                        _trigger_label_zh(trigger_type),
                     )
                 return {"status": "skipped_paused", "job_id": job.id, "job_name": job.name}
             raise JobPausedError(f"Job '{job.name}' is paused; resume it first")
@@ -1597,7 +1634,7 @@ class SyncEngine:
                 if trigger_type == "schedule":
                     with log_context_scope(job_id=job.id, job_name=job.name):
                         logger.warning(
-                            "Job '%s' is still running from previous trigger; skipping overlapping schedule",
+                            "任务「%s」上一次运行尚未结束，跳过本次定时触发",
                             job.name,
                         )
                     return {"status": "skipped_locked", "job_id": job.id, "job_name": job.name}
@@ -1648,7 +1685,7 @@ class SyncEngine:
                     raise TransferCancelledError("Job cancelled before start")
 
                 if not selected_rules:
-                    logger.info("Job '%s' has no enabled directory rules to execute", job.name)
+                    logger.info("任务「%s」没有可执行的已启用目录规则", job.name)
                     self.db.finish_job_run(
                         run_id,
                         job_id=job.id,
@@ -1690,14 +1727,14 @@ class SyncEngine:
                 effective_parallel = min(requested_parallel, max_conn_sessions, len(selected_rules))
 
                 logger.info(
-                    "Starting job '%s' (trigger=%s, connection=%s [%s://%s], rules=%d, mode=%s, concurrency=%d/%d)",
+                    "开始执行任务「%s」（触发方式=%s，连接=%s [%s://%s]，规则数=%d，执行模式=%s，并发=%d/%d）",
                     job.name,
-                    trigger_type,
+                    _trigger_label_zh(trigger_type),
                     job.connection_ref,
                     conn_row["protocol"],
                     remote_host,
                     len(selected_rules),
-                    job.execution.mode,
+                    _execution_mode_label_zh(job.execution.mode),
                     effective_parallel,
                     max_conn_sessions,
                 )
@@ -1780,17 +1817,17 @@ class SyncEngine:
                 except HostKeyVerificationError as exc:
                     fatal_error = str(exc)
                     host_key_mismatch = True
-                    logger.error("Job '%s' blocked by host key verification failure: %s", job.name, fatal_error)
+                    logger.error("任务「%s」因主机密钥校验失败被阻断：%s", job.name, fatal_error)
                 except InsufficientDiskSpaceError as exc:
                     fatal_error = str(exc)
                     low_disk = True
-                    logger.error("Job '%s' aborted due to insufficient disk space: %s", job.name, fatal_error)
+                    logger.error("任务「%s」因磁盘空间不足中止：%s", job.name, fatal_error)
                 except Exception as exc:
                     if cancel_event.is_set():
                         cancelled = True
                     else:
                         fatal_error = str(exc)
-                        logger.error("Job '%s' failed with fatal error: %s", job.name, fatal_error)
+                        logger.error("任务「%s」因致命错误失败：%s", job.name, fatal_error)
                 finally:
                     ctx.close()
 
@@ -1851,10 +1888,10 @@ class SyncEngine:
                 progress.finish(final_status)
 
                 logger.info(
-                    "Job '%s' completed [%s]: downloaded=%d (%d B), skipped=%d, failed=%d, pruned_dirs=%d "
-                    "(shared context opened %d TCP connection(s), %d session(s))",
+                    "任务「%s」结束 [%s]：下载=%d（%d B），跳过=%d，失败=%d，清理目录=%d"
+                    "（共享连接共建立 %d 个 TCP 连接、%d 个会话）",
                     job.name,
-                    final_status,
+                    _job_status_label_zh(final_status),
                     tot_dl,
                     tot_bytes,
                     tot_skipped,
@@ -1989,6 +2026,12 @@ class SyncEngine:
                 error_message=stop_message,
                 summary={"paused": True} if paused_stop else {"cancelled": True},
             )
+            logger.info(
+                "任务「%s」结束 [%s]：任务在开始前已%s",
+                job.name,
+                _job_status_label_zh(stop_status),
+                "暂停" if paused_stop else "取消",
+            )
             return {
                 "run_id": run_id,
                 "job_id": job.id,
@@ -1998,6 +2041,7 @@ class SyncEngine:
                 "error_message": stop_message,
             }
         except InsufficientDiskSpaceError as exc:
+            logger.error("任务「%s」因磁盘空间不足中止：%s", job.name, exc)
             self._emit_event(
                 NotificationEvent(
                     event_type=NotificationEventType.LOW_DISK,
@@ -2043,7 +2087,7 @@ class SyncEngine:
                 "error_message": str(exc),
             }
         except Exception as exc:
-            logger.exception("Job '%s' aborted before completion: %s", job.name, exc)
+            logger.exception("任务「%s」在完成前异常中止：%s", job.name, exc)
             if run_id:
                 try:
                     self.db.finish_job_run(
@@ -2060,7 +2104,7 @@ class SyncEngine:
                         summary={"error": str(exc)},
                     )
                 except Exception:
-                    logger.exception("Failed to persist failure state for job '%s'", job.name)
+                    logger.exception("保存任务「%s」的失败状态时出错", job.name)
             raise
         finally:
             self.locks.clear_job_transfers(job.id)
@@ -2080,9 +2124,9 @@ class SyncEngine:
             if trigger_type in ("schedule", "startup"):
                 with log_context_scope(job_id=job.id, job_name=job.name):
                     logger.info(
-                        "Job '%s' is paused; skipping %s trigger until resumed",
+                        "任务「%s」已暂停，跳过%s触发，恢复后再执行",
                         job.name,
-                        trigger_type,
+                        _trigger_label_zh(trigger_type),
                     )
                 return {"status": "skipped_paused", "job_id": job.id, "job_name": job.name}
             raise JobPausedError(f"Job '{job.name}' is paused; resume it first")
@@ -2143,7 +2187,7 @@ class SyncEngine:
                         summary={"start_error": str(exc)},
                     )
                 except Exception:
-                    logger.exception("Failed to persist start failure for job '%s'", job.name)
+                    logger.exception("保存任务「%s」的启动失败状态时出错", job.name)
             self.locks.release(job.id)
             raise
 

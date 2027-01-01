@@ -641,10 +641,13 @@ def test_many_skipped_files_stay_out_of_recent_without_evicting_completed_or_fai
         assert runs and runs[0]["skipped_files"] == skip_total
         log_text = settings.log_file.read_text(encoding="utf-8")
         skipped_logs = [
-            line for line in log_text.splitlines() if "Skipped " in line and "skip_" in line
+            line for line in log_text.splitlines() if "跳过 " in line and "skip_" in line
         ]
         assert len(skipped_logs) == skip_total
-        assert f"skipped={skip_total}" in log_text
+        assert "跳过 " in skipped_logs[0] and "[未匹配包含规则]：未匹配包含规则" in skipped_logs[0]
+        assert f"跳过={skip_total}" in log_text
+        assert "开始执行任务「skip-recent-job」（触发方式=手动" in log_text
+        assert "任务「skip-recent-job」结束 [成功]：" in log_text
 
 
 # ---------------- GET /api/transfers contract + auth ----------------
