@@ -20,7 +20,6 @@ import { GsConfirmDialog } from './primitives/GsConfirmDialog';
 import { GsInspectorDrawer } from './primitives/GsInspectorDrawer';
 import { GsSegmented } from './primitives/GsSegmented';
 import { GsStatusChip } from './primitives/GsStatusChip';
-import type { StatusTone } from './primitives/GsStatusChip';
 import { GsToggleSwitch } from './primitives/GsToggleSwitch';
 import { PageHeader } from './primitives/PageHeader';
 import { PreviewDrawer } from './PreviewDrawer';
@@ -37,28 +36,6 @@ const CRON_PRESETS = [
   { value: '0 2 * * *', label: '每日 02:00' },
   { value: '0 3 * * 1', label: '每周一 03:00' },
 ];
-
-const STATUS_LABEL: Record<string, string> = {
-  idle: '空闲',
-  running: '运行中',
-  success: '成功',
-  partial: '部分',
-  failed: '失败',
-  cancelled: '已停止',
-  paused: '已暂停',
-  skipped_locked: '跳过',
-};
-
-const STATUS_TONE: Record<string, StatusTone> = {
-  idle: 'neutral',
-  running: 'info',
-  success: 'online',
-  partial: 'warn',
-  failed: 'danger',
-  cancelled: 'neutral',
-  paused: 'warn',
-  skipped_locked: 'neutral',
-};
 
 interface PathConfig {
   downloadDir: string;
@@ -684,9 +661,7 @@ export const JobsView: React.FC<Props> = ({ notify, capabilities }) => {
                           <span className="gs-mono">{job.directory_rules.length}</span>
                         </td>
                         <td data-label="状态">
-                          <GsStatusChip tone={STATUS_TONE[job.last_status] || 'neutral'}>
-                            {STATUS_LABEL[job.last_status] || job.last_status}
-                          </GsStatusChip>
+                          <GsStatusChip status={job.last_status} />
                         </td>
                         <td data-label="操作" className="cell-actions">
                           <span className="cell-actions-inner job-actions">

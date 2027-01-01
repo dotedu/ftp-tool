@@ -4,42 +4,11 @@ import { api, formatBytes, formatDateTime, formatEta, formatSpeed } from '../api
 import type { ActiveRunProgress, NotifyFn, OverviewResponse } from '../types';
 import { GsConfirmDialog } from './primitives/GsConfirmDialog';
 import { GsStatusChip } from './primitives/GsStatusChip';
-import type { StatusTone } from './primitives/GsStatusChip';
 import { PageHeader } from './primitives/PageHeader';
 
 interface Props {
   notify: NotifyFn;
   onNavigateTransfers: () => void;
-}
-
-const STATUS_LABEL: Record<string, string> = {
-  success: '成功',
-  running: '运行中',
-  cancelling: '停止中',
-  cancelled: '已停止',
-  failed: '失败',
-  partial: '部分',
-  skipped_locked: '跳过',
-  idle: '空闲',
-};
-
-const STATUS_TONE: Record<string, StatusTone> = {
-  success: 'online',
-  running: 'info',
-  cancelling: 'warn',
-  cancelled: 'neutral',
-  failed: 'danger',
-  partial: 'warn',
-  skipped_locked: 'neutral',
-  idle: 'neutral',
-};
-
-function labelStatus(status: string): string {
-  return STATUS_LABEL[status] || status || '空闲';
-}
-
-function toneStatus(status: string): StatusTone {
-  return STATUS_TONE[status] || 'neutral';
 }
 
 export const DashboardView: React.FC<Props> = ({ notify, onNavigateTransfers }) => {
@@ -111,7 +80,7 @@ export const DashboardView: React.FC<Props> = ({ notify, onNavigateTransfers }) 
       />
 
       <section className="canvas" aria-label="关键指标">
-        <div className="gs-kpi-grid">
+        <div className="gs-kpi-grid gs-kpi-grid--five">
           <div className="gs-kpi-cell">
             <span className="gs-kpi-label">任务总数</span>
             <span className="gs-kpi-value gs-mono">{stats.jobs_total}</span>
@@ -252,7 +221,7 @@ export const DashboardView: React.FC<Props> = ({ notify, onNavigateTransfers }) 
                       <span className="gs-mono">{job.directory_rules.length}</span>
                     </td>
                     <td data-label="状态">
-                      <GsStatusChip tone={toneStatus(job.last_status)}>{labelStatus(job.last_status)}</GsStatusChip>
+                      <GsStatusChip status={job.last_status} />
                     </td>
                     <td data-label="最近运行">
                       <span className="gs-mono">{formatDateTime(job.last_run_at)}</span>
@@ -284,7 +253,7 @@ export const DashboardView: React.FC<Props> = ({ notify, onNavigateTransfers }) 
                     <span className="cell-main">{run.job_name}</span>
                   </td>
                   <td data-label="状态">
-                    <GsStatusChip tone={toneStatus(run.status)}>{labelStatus(run.status)}</GsStatusChip>
+                    <GsStatusChip status={run.status} />
                   </td>
                   <td data-label="文件">
                     <span className="gs-mono">{run.downloaded_files}</span>

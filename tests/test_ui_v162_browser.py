@@ -80,9 +80,17 @@ AUDIT_JS = r"""
       tableIssues.push('table missing .table-wrap');
       return;
     }
-    const tr = t.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
-    if (tr.right > wr.right + 1 || tr.left < wr.left - 1) {
-      tableIssues.push(`table overflow ${Math.round(tr.right)}>${Math.round(wr.right)}`);
+    const wr = wrap.getBoundingClientRect();
+    if (wr.right > window.innerWidth + 1 || wr.left < -1) {
+      tableIssues.push(`table wrap overflow ${Math.round(wr.right)}>${window.innerWidth}`);
+      return;
+    }
+    const overflowX = getComputedStyle(wrap).overflowX;
+    if (overflowX !== 'auto' && overflowX !== 'scroll') {
+      const tr = t.getBoundingClientRect();
+      if (tr.right > wr.right + 1 || tr.left < wr.left - 1) {
+        tableIssues.push(`table overflow ${Math.round(tr.right)}>${Math.round(wr.right)}`);
+      }
     }
   });
 
@@ -1598,3 +1606,433 @@ def test_ui_v162_transfers_and_path_preview_browser(tmp_path: Path) -> None:
             pass
 
     assert not failures, "Transfers and path preview failures:\n" + "\n".join(failures[:40])
+
+
+def test_ui_v162_narrow_desktop_1047_browser(tmp_path: Path) -> None:
+    dist_index = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "index.html"
+    assert dist_index.exists(), "frontend/dist not built; run pnpm build before pytest"
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        download_dir=tmp_path / "download",
+        log_dir=tmp_path / "logs",
+        db_path=tmp_path / "data" / "fileflow.db",
+        log_file=tmp_path / "logs" / "agent.log",
+        auth_enabled=False,
+    )
+    settings.ensure_directories()
+    app = create_app(settings)
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and not server.started:
+        time.sleep(0.05)
+    assert server.started, "uvicorn test server failed to start"
+    _seed_app_data(app, settings)
+    db = app.state.db
+
+    conn = db.create_connection(
+        ConnectionPayload(
+            name="CRSTRON",
+            protocol="sftp",
+            host="ftp.crestron.com",
+            port=22,
+            username="ftpuser",
+            password="DemoConnectionPassword",
+            auth_type="password",
+            proxy_policy="proxy",
+            max_concurrent_sessions=3,
+            timeout_seconds=30,
+        )
+    )
+    rules = [
+        DirectoryRulePayload(
+            name="crestron_construct" if idx == 0 else f"规则 {idx}",
+            remote_path=f"/firmware/crestron/{idx}",
+            target_subdir=f"crestron-{idx}",
+            recursive=True,
+        )
+        for idx in range(18)
+    ]
+    job = db.create_job(
+        JobPayload(
+            name="快思聪-固件",
+            enabled=True,
+            schedule="*/30 * * * *",
+            connection_ref=conn["id"],
+            execution=JobExecutionConfig(mode="serial", retry_count=3, retry_delay_seconds=3.0, timeout_seconds=60),
+            directory_rules=rules,
+        ),
+        settings.download_dir,
+    )
+    paused_run_id = db.create_job_run(job_id=job.id, job_name=job.name, trigger_type="manual_job")
+    db.finish_job_run(
+        paused_run_id,
+        job_id=job.id,
+        status="paused",
+        scanned_files=18,
+        downloaded_files=0,
+        downloaded_bytes=0,
+        skipped_files=18,
+        failed_files=0,
+        pruned_dirs=0,
+        error_message=None,
+        summary={"paused": True},
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    db.append_log_entry(
+        {
+            "timestamp": now,
+            "level": "INFO",
+            "logger": "fileflow.engine",
+            "job_id": job.id,
+            "job_name": job.name,
+            "rule_id": job.directory_rules[0].id,
+            "rule_name": "crestron_construct",
+            "run_id": paused_run_id,
+            "message": "Skipped crestron_construct: 18 files unchanged since last successful run",
+        }
+    )
+
+    base_url = f"http://127.0.0.1:{port}/"
+    profile_dir = tmp_path / "edge-profile-1047"
+    edge = None
+    ws = None
+    failures: list[str] = []
+    try:
+        edge, ws, cdp = _launch_edge_cdp(profile_dir)
+        cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1047, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+        )
+        cdp.clear_events()
+        cdp.send("Page.navigate", {"url": f"{base_url}?case=narrow-desktop-1047"})
+        _wait_until(
+            cdp,
+            "document.readyState === 'complete' && document.querySelector('h1')?.textContent === '概览' && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        time.sleep(0.12)
+        cdp.drain()
+
+        paused_check = cdp.eval(
+            r"""(() => {
+  const statusCells = [...document.querySelectorAll('td[data-label="状态"]')];
+  const texts = statusCells.map((td) => td.textContent.replace(/\s+/g, ' ').trim());
+  return {
+    barePaused: texts.filter((text) => text.toLowerCase() === 'paused').length,
+    hasPausedZh: texts.includes('已暂停'),
+    statusTexts: texts,
+  };
+})()"""
+        )
+        if int(paused_check.get("barePaused", 0)) > 0:
+            failures.append(f"[1047x900/概览] 最近运行出现裸英文 paused: {paused_check.get('statusTexts')}")
+        if not paused_check.get("hasPausedZh"):
+            failures.append(f"[1047x900/概览] 最近运行缺少已暂停状态: {paused_check.get('statusTexts')}")
+
+        kpi_check = cdp.eval(
+            r"""(() => {
+  const grid = document.querySelector('.gs-kpi-grid');
+  if (!grid) return null;
+  const cells = [...grid.querySelectorAll('.gs-kpi-cell')];
+  const cols = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
+  const rects = cells.map((cell) => cell.getBoundingClientRect());
+  return {
+    count: cells.length,
+    cols,
+    tops: rects.map((rect) => Math.round(rect.top)),
+    widths: rects.map((rect) => Math.round(rect.width)),
+  };
+})()"""
+        )
+        if not kpi_check or kpi_check.get("count") != 5:
+            failures.append(f"[1047x900/概览] KPI 数量异常: {kpi_check}")
+        else:
+            tops = kpi_check["tops"]
+            widths = kpi_check["widths"]
+            if kpi_check["cols"] != 5:
+                failures.append(f"[1047x900/概览] 桌面 KPI 列数={kpi_check['cols']}")
+            if max(tops) - min(tops) > 1:
+                failures.append(f"[1047x900/概览] KPI 出现孤格 tops={tops}")
+            if max(widths) - min(widths) > 2:
+                failures.append(f"[1047x900/概览] KPI 列宽不均 widths={widths}")
+        _assert_audit(_audit(cdp), "1047x900/light/概览", failures, expect_dialog=False)
+
+        _click_text(cdp, "运行日志")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '运行日志' && document.querySelectorAll('.gs-skeleton').length === 0 && document.body.textContent.includes('crestron_construct')",
+        )
+        time.sleep(0.12)
+        cdp.drain()
+        log_check = cdp.eval(
+            r"""(() => {
+  const lineCount = (el) => {
+    if (!el) return -1;
+    const rects = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.textContent.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (rect.width > 0 && rect.height > 0) rects.push(rect);
+      }
+    }
+    const tops = [];
+    for (const rect of rects) {
+      const top = Math.round(rect.top);
+      if (!tops.some((value) => Math.abs(value - top) <= 2)) tops.push(top);
+    }
+    return tops.length;
+  };
+  const table = document.querySelector('table.table--logs');
+  if (!table) return null;
+  const messageHeader = [...table.querySelectorAll('thead th')].find((th) => th.textContent.trim() === '消息');
+  const messageCell = [...table.querySelectorAll('td.logs-message')].find((td) => td.textContent.includes('Skipped crestron_construct'));
+  const messageValue = messageCell ? (messageCell.querySelector('.cell-value') || messageCell) : null;
+  const ruleCell = [...table.querySelectorAll('td[data-label="规则"]')].find((td) => td.textContent.includes('crestron_construct'));
+  const ruleValue = ruleCell ? (ruleCell.querySelector('span') || ruleCell) : null;
+  return {
+    headerAlign: messageHeader ? getComputedStyle(messageHeader).textAlign : null,
+    valueAlign: messageValue ? getComputedStyle(messageValue).textAlign : null,
+    messageWidth: messageCell ? Math.round(messageCell.getBoundingClientRect().width) : 0,
+    messageLines: lineCount(messageValue),
+    ruleLines: lineCount(ruleValue),
+  };
+})()"""
+        )
+        if not log_check:
+            failures.append("[1047x900/运行日志] 日志表格缺失")
+        else:
+            if log_check.get("headerAlign") not in ("left", "start"):
+                failures.append(f"[1047x900/运行日志] 消息表头未左对齐: {log_check.get('headerAlign')}")
+            if log_check.get("valueAlign") not in ("left", "start"):
+                failures.append(f"[1047x900/运行日志] 消息正文未左对齐: {log_check.get('valueAlign')}")
+            if log_check.get("messageLines", 99) > 2:
+                failures.append(f"[1047x900/运行日志] 消息折行过多 lines={log_check.get('messageLines')}")
+            if log_check.get("messageWidth", 0) < 360:
+                failures.append(f"[1047x900/运行日志] 消息列过窄 width={log_check.get('messageWidth')}")
+            if log_check.get("ruleLines") != 1:
+                failures.append(f"[1047x900/运行日志] 规则名断行 lines={log_check.get('ruleLines')}")
+        _assert_audit(_audit(cdp), "1047x900/light/运行日志", failures, expect_dialog=False)
+
+        _click_text(cdp, "同步任务")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '同步任务' && document.querySelectorAll('.gs-skeleton').length === 0 && document.body.textContent.includes('快思聪-固件')",
+        )
+        time.sleep(0.12)
+        cdp.drain()
+        jobs_check = cdp.eval(
+            r"""(() => {
+  const lineCount = (el) => {
+    if (!el) return -1;
+    const rects = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.textContent.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (rect.width > 0 && rect.height > 0) rects.push(rect);
+      }
+    }
+    const tops = [];
+    for (const rect of rects) {
+      const top = Math.round(rect.top);
+      if (!tops.some((value) => Math.abs(value - top) <= 2)) tops.push(top);
+    }
+    return tops.length;
+  };
+  const table = document.querySelector('table.table--jobs');
+  if (!table) return null;
+  const row = [...table.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('快思聪-固件'));
+  if (!row) return null;
+  const pick = (label, selector) => {
+    const td = row.querySelector(`td[data-label="${label}"]`);
+    if (!td) return null;
+    const target = selector ? td.querySelector(selector) : td;
+    return {
+      text: target ? target.textContent.replace(/\s+/g, ' ').trim() : '',
+      lines: lineCount(target),
+      width: Math.round(td.getBoundingClientRect().width),
+    };
+  };
+  const actionsCell = row.querySelector('td[data-label="操作"]');
+  return {
+    name: pick('任务名称', '.cell-main'),
+    cron: pick('Cron', '.gs-mono'),
+    next: pick('下次触发', '.gs-mono'),
+    rules: pick('规则', '.gs-mono'),
+    status: pick('状态', '.gs-status-chip'),
+    actionsWhiteSpace: actionsCell ? getComputedStyle(actionsCell).whiteSpace : null,
+  };
+})()"""
+        )
+        if not jobs_check:
+            failures.append("[1047x900/同步任务] 目标任务行缺失")
+        else:
+            for key, label in (("name", "任务名称"), ("cron", "Cron"), ("next", "下次触发"), ("rules", "规则"), ("status", "状态")):
+                item = jobs_check.get(key)
+                if not item:
+                    failures.append(f"[1047x900/同步任务] {label} 单元格缺失")
+                elif item.get("lines") != 1:
+                    failures.append(f"[1047x900/同步任务] {label} 断行 lines={item.get('lines')} text={item.get('text')}")
+            name_item = jobs_check.get("name") or {}
+            cron_item = jobs_check.get("cron") or {}
+            next_item = jobs_check.get("next") or {}
+            rules_item = jobs_check.get("rules") or {}
+            if name_item.get("width", 0) < 120:
+                failures.append(f"[1047x900/同步任务] 任务名称列过窄 width={name_item.get('width')}")
+            if cron_item.get("width", 0) < 120:
+                failures.append(f"[1047x900/同步任务] Cron 列过窄 width={cron_item.get('width')}")
+            if next_item.get("width", 0) < 180:
+                failures.append(f"[1047x900/同步任务] 下次触发列过窄 width={next_item.get('width')}")
+            if rules_item.get("width", 0) < 50:
+                failures.append(f"[1047x900/同步任务] 规则列过窄 width={rules_item.get('width')}")
+            if jobs_check.get("actionsWhiteSpace") != "nowrap":
+                failures.append(f"[1047x900/同步任务] 操作列未 nowrap: {jobs_check.get('actionsWhiteSpace')}")
+        _assert_audit(_audit(cdp), "1047x900/light/同步任务", failures, expect_dialog=False)
+
+        _click_text(cdp, "连接配置")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '连接配置' && document.querySelectorAll('.gs-skeleton').length === 0 && document.body.textContent.includes('CRSTRON')",
+        )
+        time.sleep(0.12)
+        cdp.drain()
+        conn_check = cdp.eval(
+            r"""(() => {
+  const lineCount = (el) => {
+    if (!el) return -1;
+    const rects = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.textContent.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (rect.width > 0 && rect.height > 0) rects.push(rect);
+      }
+    }
+    const tops = [];
+    for (const rect of rects) {
+      const top = Math.round(rect.top);
+      if (!tops.some((value) => Math.abs(value - top) <= 2)) tops.push(top);
+    }
+    return tops.length;
+  };
+  const table = document.querySelector('table.table--connections');
+  if (!table) return null;
+  const row = [...table.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('CRSTRON'));
+  if (!row) return null;
+  const pick = (label, selector) => {
+    const td = row.querySelector(`td[data-label="${label}"]`);
+    if (!td) return null;
+    const target = selector ? td.querySelector(selector) : td;
+    return {
+      text: target ? target.textContent.replace(/\s+/g, ' ').trim() : '',
+      lines: lineCount(target),
+      width: Math.round(td.getBoundingClientRect().width),
+    };
+  };
+  return {
+    name: pick('名称', '.cell-main'),
+    protocol: pick('协议', '.gs-mono'),
+    host: pick('主机端口', '.cell-value'),
+    proxy: pick('代理策略', 'span'),
+    session: pick('会话', '.gs-mono'),
+  };
+})()"""
+        )
+        if not conn_check:
+            failures.append("[1047x900/连接配置] 目标连接行缺失")
+        else:
+            for key, label in (("name", "名称"), ("protocol", "协议"), ("host", "主机端口"), ("proxy", "代理策略"), ("session", "会话")):
+                item = conn_check.get(key)
+                if not item:
+                    failures.append(f"[1047x900/连接配置] {label} 单元格缺失")
+                elif item.get("lines") != 1:
+                    failures.append(f"[1047x900/连接配置] {label} 断行 lines={item.get('lines')} text={item.get('text')}")
+            if (conn_check.get("protocol") or {}).get("width", 0) < 80:
+                failures.append(f"[1047x900/连接配置] 协议列过窄 width={(conn_check.get('protocol') or {}).get('width')}")
+            if (conn_check.get("proxy") or {}).get("width", 0) < 90:
+                failures.append(f"[1047x900/连接配置] 代理策略列过窄 width={(conn_check.get('proxy') or {}).get('width')}")
+            if (conn_check.get("host") or {}).get("width", 0) < 180:
+                failures.append(f"[1047x900/连接配置] 主机端口列过窄 width={(conn_check.get('host') or {}).get('width')}")
+        _assert_audit(_audit(cdp), "1047x900/light/连接配置", failures, expect_dialog=False)
+
+        cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+        )
+        _click_text(cdp, "概览")
+        _wait_until(
+            cdp,
+            "document.querySelector('h1')?.textContent === '概览' && !!document.querySelector('.gs-kpi-grid') && document.querySelectorAll('.gs-skeleton').length === 0",
+        )
+        time.sleep(0.12)
+        cdp.drain()
+        mobile_kpi = cdp.eval(
+            r"""(() => {
+  const grid = document.querySelector('.gs-kpi-grid');
+  if (!grid) return null;
+  const cells = [...grid.querySelectorAll('.gs-kpi-cell')];
+  const gridRect = grid.getBoundingClientRect();
+  const lastRect = cells.length ? cells[cells.length - 1].getBoundingClientRect() : null;
+  const cols = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
+  return {
+    count: cells.length,
+    cols,
+    gridWidth: Math.round(gridRect.width),
+    lastWidth: lastRect ? Math.round(lastRect.width) : 0,
+    firstRowTops: cells.slice(0, 2).map((cell) => Math.round(cell.getBoundingClientRect().top)),
+  };
+})()"""
+        )
+        if not mobile_kpi or mobile_kpi.get("count") != 5:
+            failures.append(f"[390x844/概览] KPI 数量异常: {mobile_kpi}")
+        else:
+            if mobile_kpi.get("cols") != 2:
+                failures.append(f"[390x844/概览] 移动 KPI 列数={mobile_kpi.get('cols')}")
+            if abs(int(mobile_kpi.get("lastWidth", 0)) - int(mobile_kpi.get("gridWidth", 0))) > 2:
+                failures.append(
+                    f"[390x844/概览] 末项 KPI 未满宽 last={mobile_kpi.get('lastWidth')} grid={mobile_kpi.get('gridWidth')}"
+                )
+            if len(set(mobile_kpi.get("firstRowTops") or [])) != 1:
+                failures.append(f"[390x844/概览] 移动 KPI 首行不齐 tops={mobile_kpi.get('firstRowTops')}")
+        _assert_audit(_audit(cdp), "390x844/light/概览", failures, expect_dialog=False)
+
+        cdp.drain()
+        for err in cdp.errors():
+            failures.append(f"[1047窄桌面/console] {err}")
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
+        if edge is not None:
+            try:
+                edge.terminate()
+                edge.wait(timeout=5)
+            except Exception:
+                try:
+                    edge.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(profile_dir, ignore_errors=True)
+        try:
+            server.should_exit = True
+            thread.join(timeout=8)
+        except Exception:
+            pass
+
+    assert not failures, "Narrow desktop 1047 failures:\n" + "\n".join(failures[:40])

@@ -597,21 +597,29 @@ a:hover { text-decoration: underline; }
 /* KPI grid — zero gray slots */
 .gs-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0;
   background: transparent;
   overflow: hidden;
   margin: -1px;
 }
 
+.gs-kpi-grid--five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+
 .gs-kpi-cell {
-  padding: var(--gs-space-4) var(--gs-space-5);
+  padding: var(--gs-space-4) var(--gs-space-4);
   border-right: 1px solid var(--gs-border-hairline);
   border-bottom: 1px solid var(--gs-border-hairline);
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: var(--gs-space-1);
+}
+
+@media (max-width: 1023px) {
+  .gs-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gs-kpi-cell { padding: var(--gs-space-3) var(--gs-space-4); }
+  .gs-kpi-grid--five .gs-kpi-cell:last-child { grid-column: 1 / -1; }
 }
 
 .gs-kpi-label {
@@ -1378,23 +1386,51 @@ a:hover { text-decoration: underline; }
   .table--downloads th:nth-child(5),
   .table--downloads td.cell-actions { width: 22%; }
 
-  .table--connections th:nth-child(1) { width: 12%; }
-  .table--connections th:nth-child(2) { width: 9%; }
-  .table--connections th:nth-child(3) { width: 17%; }
-  .table--connections th:nth-child(4) { width: 11%; }
-  .table--connections th:nth-child(5) { width: 22%; }
-  .table--connections th:nth-child(6) { width: 8%; }
-  .table--connections th:nth-child(7),
-  .table--connections td.cell-actions { width: 21%; }
+  .table--connections { min-width: 1120px; }
+  .table--connections th:nth-child(1) { width: 148px; }
+  .table--connections th:nth-child(2) { width: 110px; }
+  .table--connections th:nth-child(3) { width: 230px; }
+  .table--connections th:nth-child(4) { width: 120px; }
+  .table--connections th:nth-child(5) { width: auto; }
+  .table--connections th:nth-child(6) { width: 68px; }
+  .table--connections th:nth-child(7) { width: 220px; }
+  .table--connections td[data-label="名称"] .cell-main,
+  .table--connections td[data-label="协议"],
+  .table--connections td[data-label="主机端口"] .cell-value,
+  .table--connections td[data-label="代理策略"],
+  .table--connections td[data-label="会话"],
+  .table--connections td[data-label="操作"] { white-space: nowrap; }
 
-  .table--jobs th:nth-child(1) { width: 10%; }
-  .table--jobs th:nth-child(2) { width: 13%; }
-  .table--jobs th:nth-child(3) { width: 12%; }
-  .table--jobs th:nth-child(4) { width: 11%; }
-  .table--jobs th:nth-child(5) { width: 5%; }
-  .table--jobs th:nth-child(6) { width: 8%; }
-  .table--jobs th:nth-child(7),
-  .table--jobs td.cell-actions { width: 41%; }
+  .table--jobs { min-width: 1150px; }
+  .table--jobs th:nth-child(1) { width: 144px; }
+  .table--jobs th:nth-child(2) { width: 132px; }
+  .table--jobs th:nth-child(3) { width: 136px; }
+  .table--jobs th:nth-child(4) { width: 194px; }
+  .table--jobs th:nth-child(5) { width: 60px; }
+  .table--jobs th:nth-child(6) { width: 96px; }
+  .table--jobs th:nth-child(7) { width: auto; }
+  .table--jobs td[data-label="Cron"],
+  .table--jobs td[data-label="Cron"] .gs-mono,
+  .table--jobs td.job-meta[data-label="下次触发"],
+  .table--jobs td.job-meta[data-label="下次触发"] .gs-mono,
+  .table--jobs td.job-meta[data-label="规则"],
+  .table--jobs td.job-meta[data-label="规则"] .gs-mono,
+  .table--jobs td[data-label="状态"],
+  .table--jobs td[data-label="操作"] { white-space: nowrap; }
+  .table--jobs td.cell-actions {
+    padding-left: var(--gs-space-1);
+    padding-right: var(--gs-space-4);
+  }
+
+  .table--logs { min-width: 1120px; }
+  .table--logs th:nth-child(1) { width: 190px; }
+  .table--logs th:nth-child(2) { width: 100px; }
+  .table--logs th:nth-child(3) { width: 140px; }
+  .table--logs th:nth-child(4) { width: 190px; }
+  .table--logs th:nth-child(5) { width: auto; text-align: left; }
+  .table--logs td[data-label="时间"],
+  .table--logs td[data-label="级别"] { white-space: nowrap; }
+  .table--logs td.logs-message { text-align: left; }
 
   .table--notifiers th:nth-child(1) { width: 13%; }
   .table--notifiers th:nth-child(2) { width: 14%; }
@@ -1408,10 +1444,6 @@ a:hover { text-decoration: underline; }
 @media (min-width: 1400px) {
   .gs-table td.cell-actions .cell-actions-inner {
     flex-wrap: nowrap;
-    white-space: nowrap;
-  }
-  .table--jobs td[data-label="Cron"] .gs-mono,
-  .table--jobs td[data-label="下次触发"] .gs-mono {
     white-space: nowrap;
   }
 }
@@ -1614,8 +1646,6 @@ a:hover { text-decoration: underline; }
     padding-bottom: calc(var(--gs-bottom-nav-h) + var(--gs-space-5) + env(safe-area-inset-bottom));
   }
 
-  .gs-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .gs-kpi-cell { padding: var(--gs-space-3) var(--gs-space-4); }
   .gs-kv-grid { grid-template-columns: 1fr; gap: var(--gs-space-3); }
   .gs-form-actions { justify-content: stretch; }
   .gs-form-actions .gs-btn { flex: 1 1 0; }
