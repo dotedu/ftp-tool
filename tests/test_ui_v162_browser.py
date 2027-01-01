@@ -1696,6 +1696,19 @@ def test_ui_v162_narrow_desktop_1047_browser(tmp_path: Path) -> None:
             "message": "Skipped crestron_construct: 18 files unchanged since last successful run",
         }
     )
+    db.append_log_entry(
+        {
+            "timestamp": now,
+            "level": "WARNING",
+            "logger": "fileflow.engine",
+            "job_id": job.id,
+            "job_name": job.name,
+            "rule_id": job.directory_rules[0].id,
+            "rule_name": "crestron_construct",
+            "run_id": paused_run_id,
+            "message": "Skipped /software/device_database/configure_pro_123456.sh.md5 [Excluded by pattern]",
+        }
+    )
 
     base_url = f"http://127.0.0.1:{port}/"
     profile_dir = tmp_path / "edge-profile-1047"
@@ -1792,17 +1805,40 @@ def test_ui_v162_narrow_desktop_1047_browser(tmp_path: Path) -> None:
   };
   const table = document.querySelector('table.table--logs');
   if (!table) return null;
+  const wrap = table.closest('.table-wrap');
+  const wrapRect = wrap ? wrap.getBoundingClientRect() : null;
+  const wrapStyle = wrap ? getComputedStyle(wrap) : null;
+  const tableRect = table.getBoundingClientRect();
   const messageHeader = [...table.querySelectorAll('thead th')].find((th) => th.textContent.trim() === '消息');
   const messageCell = [...table.querySelectorAll('td.logs-message')].find((td) => td.textContent.includes('Skipped crestron_construct'));
   const messageValue = messageCell ? (messageCell.querySelector('.cell-value') || messageCell) : null;
   const ruleCell = [...table.querySelectorAll('td[data-label="规则"]')].find((td) => td.textContent.includes('crestron_construct'));
   const ruleValue = ruleCell ? (ruleCell.querySelector('span') || ruleCell) : null;
+  const longCell = [...table.querySelectorAll('td.logs-message')].find((td) => td.textContent.includes('configure_pro_123456.sh.md5'));
+  const longValue = longCell ? (longCell.querySelector('.cell-value') || longCell) : null;
+  const longCellRect = longCell ? longCell.getBoundingClientRect() : null;
+  const longValueRect = longValue ? longValue.getBoundingClientRect() : null;
   return {
     headerAlign: messageHeader ? getComputedStyle(messageHeader).textAlign : null,
     valueAlign: messageValue ? getComputedStyle(messageValue).textAlign : null,
     messageWidth: messageCell ? Math.round(messageCell.getBoundingClientRect().width) : 0,
     messageLines: lineCount(messageValue),
     ruleLines: lineCount(ruleValue),
+    wrapOverflowX: wrapStyle ? wrapStyle.overflowX : null,
+    wrapRight: wrapRect ? wrapRect.right : 0,
+    wrapScrollWidth: wrap ? wrap.scrollWidth : -1,
+    wrapClientWidth: wrap ? wrap.clientWidth : -1,
+    tableRight: tableRect.right,
+    longFound: !!longCell,
+    longText: longValue ? longValue.textContent.trim() : '',
+    longCellRight: longCellRect ? longCellRect.right : 0,
+    longValueRight: longValueRect ? longValueRect.right : 0,
+    longLines: lineCount(longValue),
+    longValueScrollWidth: longValue ? longValue.scrollWidth : -1,
+    longValueClientWidth: longValue ? longValue.clientWidth : -1,
+    docScrollWidth: document.documentElement.scrollWidth,
+    bodyScrollWidth: document.body.scrollWidth,
+    viewportWidth: window.innerWidth,
   };
 })()"""
         )
@@ -1813,12 +1849,43 @@ def test_ui_v162_narrow_desktop_1047_browser(tmp_path: Path) -> None:
                 failures.append(f"[1047x900/运行日志] 消息表头未左对齐: {log_check.get('headerAlign')}")
             if log_check.get("valueAlign") not in ("left", "start"):
                 failures.append(f"[1047x900/运行日志] 消息正文未左对齐: {log_check.get('valueAlign')}")
-            if log_check.get("messageLines", 99) > 2:
+            if log_check.get("messageLines", 99) > 4:
                 failures.append(f"[1047x900/运行日志] 消息折行过多 lines={log_check.get('messageLines')}")
-            if log_check.get("messageWidth", 0) < 360:
+            if log_check.get("messageWidth", 0) < 180:
                 failures.append(f"[1047x900/运行日志] 消息列过窄 width={log_check.get('messageWidth')}")
             if log_check.get("ruleLines") != 1:
                 failures.append(f"[1047x900/运行日志] 规则名断行 lines={log_check.get('ruleLines')}")
+            if log_check.get("wrapOverflowX") == "hidden":
+                failures.append("[1047x900/运行日志] 表格容器横向裁剪 overflow-x=hidden")
+            if log_check.get("tableRight", 0) > log_check.get("wrapRight", 0) + 1:
+                failures.append(
+                    f"[1047x900/运行日志] 日志表格超出卡片宽度 table={log_check.get('tableRight')} wrap={log_check.get('wrapRight')}"
+                )
+            if log_check.get("wrapScrollWidth", 0) > log_check.get("wrapClientWidth", 0) + 1:
+                failures.append(
+                    f"[1047x900/运行日志] 表格容器存在隐藏横向内容 {log_check.get('wrapScrollWidth')}>{log_check.get('wrapClientWidth')}"
+                )
+            if not log_check.get("longFound"):
+                failures.append("[1047x900/运行日志] 缺少长路径日志条目")
+            else:
+                if log_check.get("longCellRight", 0) > log_check.get("wrapRight", 0) + 1:
+                    failures.append(
+                        f"[1047x900/运行日志] 消息单元格被卡片右侧裁切 cell={log_check.get('longCellRight')} wrap={log_check.get('wrapRight')}"
+                    )
+                if log_check.get("longValueRight", 0) > log_check.get("longCellRight", 0) + 1:
+                    failures.append(
+                        f"[1047x900/运行日志] 消息文本溢出单元格 value={log_check.get('longValueRight')} cell={log_check.get('longCellRight')}"
+                    )
+                if log_check.get("longValueScrollWidth", 0) > log_check.get("longValueClientWidth", 0) + 1:
+                    failures.append(
+                        f"[1047x900/运行日志] 长消息未完整换行 scroll={log_check.get('longValueScrollWidth')} client={log_check.get('longValueClientWidth')}"
+                    )
+                if log_check.get("longLines", 0) < 2:
+                    failures.append(f"[1047x900/运行日志] 长消息未换行 lines={log_check.get('longLines')}")
+            if max(log_check.get("docScrollWidth", 0), log_check.get("bodyScrollWidth", 0)) > log_check.get("viewportWidth", 0) + 1:
+                failures.append(
+                    f"[1047x900/运行日志] 页面横向溢出 doc={log_check.get('docScrollWidth')} body={log_check.get('bodyScrollWidth')} vw={log_check.get('viewportWidth')}"
+                )
         _assert_audit(_audit(cdp), "1047x900/light/运行日志", failures, expect_dialog=False)
 
         _click_text(cdp, "同步任务")
@@ -1865,13 +1932,26 @@ def test_ui_v162_narrow_desktop_1047_browser(tmp_path: Path) -> None:
     };
   };
   const actionsCell = row.querySelector('td[data-label="操作"]');
+  const wrap = table.closest('.table-wrap');
+  const wrapRect = wrap ? wrap.getBoundingClientRect() : null;
+  const hostCell = row.querySelector('td[data-label="连接"]');
+  const hostEl = hostCell ? hostCell.querySelector('.cell-sub') : null;
+  const hostRect = hostEl ? hostEl.getBoundingClientRect() : null;
   return {
     name: pick('任务名称', '.cell-main'),
+    host: pick('连接', '.cell-sub'),
     cron: pick('Cron', '.gs-mono'),
     next: pick('下次触发', '.gs-mono'),
     rules: pick('规则', '.gs-mono'),
     status: pick('状态', '.gs-status-chip'),
     actionsWhiteSpace: actionsCell ? getComputedStyle(actionsCell).whiteSpace : null,
+    hostWhiteSpace: hostEl ? getComputedStyle(hostEl).whiteSpace : null,
+    hostRight: hostRect ? hostRect.right : 0,
+    hostCellRight: hostCell ? hostCell.getBoundingClientRect().right : 0,
+    wrapRight: wrapRect ? wrapRect.right : 0,
+    docScrollWidth: document.documentElement.scrollWidth,
+    bodyScrollWidth: document.body.scrollWidth,
+    viewportWidth: window.innerWidth,
   };
 })()"""
         )
@@ -1898,6 +1978,24 @@ def test_ui_v162_narrow_desktop_1047_browser(tmp_path: Path) -> None:
                 failures.append(f"[1047x900/同步任务] 规则列过窄 width={rules_item.get('width')}")
             if jobs_check.get("actionsWhiteSpace") != "nowrap":
                 failures.append(f"[1047x900/同步任务] 操作列未 nowrap: {jobs_check.get('actionsWhiteSpace')}")
+            host_item = jobs_check.get("host")
+            if not host_item:
+                failures.append("[1047x900/同步任务] 连接主机单元格缺失")
+            else:
+                if host_item.get("text") != "ftp.crestron.com:22":
+                    failures.append(f"[1047x900/同步任务] 连接主机文本异常 text={host_item.get('text')}")
+                if host_item.get("lines") != 1:
+                    failures.append(f"[1047x900/同步任务] 连接主机断行 lines={host_item.get('lines')} text={host_item.get('text')}")
+            if jobs_check.get("hostWhiteSpace") != "nowrap":
+                failures.append(f"[1047x900/同步任务] 连接主机未 nowrap: {jobs_check.get('hostWhiteSpace')}")
+            if jobs_check.get("hostCellRight", 0) > jobs_check.get("wrapRight", 0) + 1:
+                failures.append(
+                    f"[1047x900/同步任务] 连接主机单元格超出容器 cell={jobs_check.get('hostCellRight')} wrap={jobs_check.get('wrapRight')}"
+                )
+            if max(jobs_check.get("docScrollWidth", 0), jobs_check.get("bodyScrollWidth", 0)) > jobs_check.get("viewportWidth", 0) + 1:
+                failures.append(
+                    f"[1047x900/同步任务] 页面横向溢出 doc={jobs_check.get('docScrollWidth')} body={jobs_check.get('bodyScrollWidth')} vw={jobs_check.get('viewportWidth')}"
+                )
         _assert_audit(_audit(cdp), "1047x900/light/同步任务", failures, expect_dialog=False)
 
         _click_text(cdp, "连接配置")

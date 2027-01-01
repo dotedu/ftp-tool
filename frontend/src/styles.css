@@ -1326,8 +1326,15 @@ a:hover { text-decoration: underline; }
 /* Logs */
 .logs-toolbar { align-items: flex-end; }
 .logs-toolbar > .gs-btn { align-self: flex-end; }
-.logs-message .cell--stack { width: 100%; }
-.logs-message .cell-value { text-align: left; }
+.logs-message .cell--stack { width: 100%; min-width: 0; }
+.logs-message .cell-value {
+  display: block;
+  min-width: 0;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 
 /* Jobs action groups */
 .job-actions { align-items: center; gap: var(--gs-space-2); }
@@ -1402,11 +1409,11 @@ a:hover { text-decoration: underline; }
   .table--connections td[data-label="操作"] { white-space: nowrap; }
 
   .table--jobs { min-width: 1150px; }
-  .table--jobs th:nth-child(1) { width: 144px; }
-  .table--jobs th:nth-child(2) { width: 132px; }
-  .table--jobs th:nth-child(3) { width: 136px; }
-  .table--jobs th:nth-child(4) { width: 194px; }
-  .table--jobs th:nth-child(5) { width: 60px; }
+  .table--jobs th:nth-child(1) { width: 128px; }
+  .table--jobs th:nth-child(2) { width: 168px; }
+  .table--jobs th:nth-child(3) { width: 128px; }
+  .table--jobs th:nth-child(4) { width: 186px; }
+  .table--jobs th:nth-child(5) { width: 56px; }
   .table--jobs th:nth-child(6) { width: 96px; }
   .table--jobs th:nth-child(7) { width: auto; }
   .table--jobs td[data-label="Cron"],
@@ -1417,20 +1424,19 @@ a:hover { text-decoration: underline; }
   .table--jobs td.job-meta[data-label="规则"] .gs-mono,
   .table--jobs td[data-label="状态"],
   .table--jobs td[data-label="操作"] { white-space: nowrap; }
+  .table--jobs td[data-label="连接"] .cell-sub { white-space: nowrap; }
   .table--jobs td.cell-actions {
     padding-left: var(--gs-space-1);
     padding-right: var(--gs-space-4);
   }
 
-  .table--logs { min-width: 1120px; }
-  .table--logs th:nth-child(1) { width: 190px; }
-  .table--logs th:nth-child(2) { width: 100px; }
-  .table--logs th:nth-child(3) { width: 140px; }
-  .table--logs th:nth-child(4) { width: 190px; }
+  .table--logs { min-width: 0; table-layout: auto; }
+  .table--logs th { width: 1%; white-space: nowrap; }
   .table--logs th:nth-child(5) { width: auto; text-align: left; }
   .table--logs td[data-label="时间"],
-  .table--logs td[data-label="级别"] { white-space: nowrap; }
-  .table--logs td.logs-message { text-align: left; }
+  .table--logs td[data-label="级别"],
+  .table--logs td.log-meta { white-space: nowrap; }
+  .table--logs td.logs-message { text-align: left; white-space: normal; }
 
   .table--notifiers th:nth-child(1) { width: 13%; }
   .table--notifiers th:nth-child(2) { width: 14%; }
