@@ -181,7 +181,7 @@
 - 所有下载以 `64 KB` 分块流式读取并写入 `.part` 临时文件；每块更新 `ProgressTracker` 快照（`current_file`、`current_rule`、`file_downloaded_bytes`、`file_total_bytes`、`percent`、`speed_bps`、`eta_seconds`、`files_completed`、`files_total`、`downloaded_files`、`downloaded_bytes`），并暴露在 `/api/overview` 的 `active_runs`。
 - 文件计数口径：`files_total` 是同一次运行中所有已枚举规则的待处理文件数之和（每条规则以其 `rule_id` 计入一次，重枚举覆盖该规则自身的计划数）；`files_completed` 是本次运行已结束处理的文件数（含跳过、去重命中与失败），始终满足 `0 <= files_completed <= files_total`；串行与 `parallel` 模式一致，不因规则切换或并行设置而覆盖/重复累加。
 - 速度 = 当前文件已传输字节增量 / 已耗时；ETA = 剩余字节 / 速度；无有效速度时 `eta_seconds=null`。多规则并行时任务级 `active_runs[].speed_bps` 为各活跃文件实时速率之和（同值暴露为 `total_speed_bps`）。
-- 文件状态表（`JobLockRegistry`，按 `(rule_id, remote_path)` 跟踪）：`downloading` 记录全部活跃文件的实时字节/百分比/速率/ETA/起止路径；`queued` 为规则枚举后经 `evaluate_file_pipeline` 去重/过滤后的真实待下载文件（排除 `AlreadyDownloaded` / `Excluded` / `NotIncluded` / `Outdated` / `SizeFiltered`，全局返回前 200 条并附 `queued_total`）；`recent` 为内存有界环形缓冲（最近 100 条 `completed` / `failed` / `skipped` 精简摘要，不写 SQLite）。每 64 KiB 仅原地更新单个活跃槽位，不深拷贝排队列表。
+- 文件状态表（`JobLockRegistry`，按 `(rule_id, remote_path)` 跟踪）：`downloading` 记录全部活跃文件的实时字节/百分比/速率/ETA/起止路径；`queued` 为规则枚举后经 `evaluate_file_pipeline` 去重/过滤后的真实待下载文件（排除 `AlreadyDownloaded` / `Excluded` / `NotIncluded` / `Outdated` / `SizeFiltered`，全局返回前 200 条并附 `queued_total`）；`recent` 为内存有界环形缓冲（最近 100 条 `completed` / `failed` 精简摘要，不记录 `skipped`，不写 SQLite）。每 64 KiB 仅原地更新单个活跃槽位，不深拷贝排队列表。
 
 ### 5.2 读超时看门狗
 
@@ -414,7 +414,7 @@
 - `downloading[]`：`job_id`、`job_name`、`rule_id`、`rule_name`、`filename`、`remote_path`、`local_path`、`downloaded_bytes`、`total_bytes`、`percent`、`speed_bps`、`eta_seconds`、`started_at`。
 - `queued[]` / `queued_total`：经 `evaluate_file_pipeline` 过滤后的真实待下载文件（全局最多返回前 200 条，`queued_total` 为真实总数）。
 - `paused[]`：来自 `jobs.last_status = 'paused'` 的任务摘要（`job_id`、`job_name`、`last_status`、`last_run_at`、`target_root`、`effective_target_root`、`rules_count` 等）。
-- `recent[]`：最近 100 条已结束文件摘要（`completed` / `failed` / `skipped`，含 `filename`、`remote_path`、`local_path`、`downloaded_bytes`、`total_bytes`、`finished_at`、可选 `error`）。
+- `recent[]`：最近 100 条已结束文件摘要（仅 `completed` / `failed`，`skipped` 不进入该缓冲；含 `filename`、`remote_path`、`local_path`、`downloaded_bytes`、`total_bytes`、`finished_at`、可选 `error`）。
 
 `/api/overview` 与 `/api/system/settings` 透出 `download_dir`；`/api/overview` 另返回 `allowed_download_roots` 与 `is_container`。
 

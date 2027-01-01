@@ -568,6 +568,85 @@ def test_pause_resume_keeps_part_protects_orphan_cleanup_and_skips_failure_alert
     assert not any(e.event_type == "job.failed" for e in capture.events)
 
 
+def test_many_skipped_files_stay_out_of_recent_without_evicting_completed_or_failed(
+    ftp_server, tmp_path: Path
+) -> None:
+    mtime = int(datetime(2026, 9, 1, tzinfo=timezone.utc).timestamp())
+    skip_total = 130  # > TRANSFER_RECENT_LIMIT (100)
+    ftp_server.write_remote_file("many/done.puf", b"DONE_PAYLOAD", mtime=mtime)
+    for idx in range(skip_total):
+        ftp_server.write_remote_file(f"many/skip_{idx:03d}.txt", b"txt", mtime=mtime)
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        db = app.state.db
+        conn_id = _create_server_connection(db, ftp_server, "skip-ftp", protocol="ftp")
+        job = db.create_job(
+            JobPayload(
+                name="skip-recent-job",
+                enabled=True,
+                schedule="0 * * * *",
+                connection_ref=conn_id,
+                execution=JobExecutionConfig(
+                    mode="serial", retry_count=0, retry_delay_seconds=0.1
+                ),
+                directory_rules=[
+                    DirectoryRulePayload(
+                        name="many",
+                        remote_path="/many",
+                        target_subdir="many",
+                        include=["*.puf"],
+                        time_filter=TimeFilterConfig(mode="since", value="2026-01-01"),
+                    )
+                ],
+            ),
+            settings.download_dir,
+        )
+        app.state.engine.locks.add_recent(
+            {
+                "job_id": "prior-job",
+                "job_name": "prior",
+                "rule_id": "prior-rule",
+                "rule_name": "prior-rule-name",
+                "filename": "prior_failed.puf",
+                "remote_path": "/prior/prior_failed.puf",
+                "local_path": str(settings.download_dir / "prior_failed.puf"),
+                "status": "failed",
+                "downloaded_bytes": 0,
+                "total_bytes": 2048,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "error": "simulated failure",
+            }
+        )
+
+        assert client.post(f"/api/jobs/{job.id}/run").status_code == 200
+        deadline = time.time() + 20
+        recent: list[dict] = []
+        while time.time() < deadline:
+            listed = client.get("/api/jobs").json()
+            if not next(j for j in listed if j["id"] == job.id)["is_running"]:
+                recent = client.get("/api/transfers").json()["recent"]
+                break
+            time.sleep(0.05)
+
+        recent_names = {item["filename"] for item in recent}
+        assert "prior_failed.puf" in recent_names
+        assert "done.puf" in recent_names
+        assert all(item["status"] != "skipped" for item in recent)
+        assert not any(name.startswith("skip_") for name in recent_names)
+        assert next(i for i in recent if i["filename"] == "prior_failed.puf")["status"] == "failed"
+
+        runs = db.list_job_runs(job_id=job.id, limit=5)
+        assert runs and runs[0]["skipped_files"] == skip_total
+        log_text = settings.log_file.read_text(encoding="utf-8")
+        skipped_logs = [
+            line for line in log_text.splitlines() if "Skipped " in line and "skip_" in line
+        ]
+        assert len(skipped_logs) == skip_total
+        assert f"skipped={skip_total}" in log_text
+
+
 # ---------------- GET /api/transfers contract + auth ----------------
 
 

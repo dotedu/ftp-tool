@@ -548,26 +548,27 @@ class ProgressTracker:
                 }
             if source is not None:
                 outcome = status or ("completed" if downloaded else "skipped")
-                entry: dict[str, Any] = {
-                    "job_id": source["job_id"],
-                    "job_name": source["job_name"],
-                    "rule_id": source["rule_id"],
-                    "rule_name": source["rule_name"],
-                    "filename": source["filename"],
-                    "remote_path": source["remote_path"],
-                    "local_path": source["local_path"],
-                    "status": outcome,
-                    "downloaded_bytes": (
-                        int(source.get("downloaded_bytes") or 0)
-                        if outcome == "completed" or downloaded
-                        else 0
-                    ),
-                    "total_bytes": int(source.get("total_bytes") or 0),
-                    "finished_at": now_iso,
-                }
-                if error:
-                    entry["error"] = str(error)
-                self._locks.add_recent(entry)
+                if outcome in ("completed", "failed"):
+                    entry: dict[str, Any] = {
+                        "job_id": source["job_id"],
+                        "job_name": source["job_name"],
+                        "rule_id": source["rule_id"],
+                        "rule_name": source["rule_name"],
+                        "filename": source["filename"],
+                        "remote_path": source["remote_path"],
+                        "local_path": source["local_path"],
+                        "status": outcome,
+                        "downloaded_bytes": (
+                            int(source.get("downloaded_bytes") or 0)
+                            if outcome == "completed" or downloaded
+                            else 0
+                        ),
+                        "total_bytes": int(source.get("total_bytes") or 0),
+                        "finished_at": now_iso,
+                    }
+                    if error:
+                        entry["error"] = str(error)
+                    self._locks.add_recent(entry)
             self._snap["files_completed"] = int(self._snap["files_completed"]) + 1
             if downloaded:
                 self._snap["downloaded_files"] = int(self._snap["downloaded_files"]) + 1
